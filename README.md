@@ -23,6 +23,19 @@ This repository provides a comprehensive PacBio HiFi analysis workflow that incl
 9. **Statistics Generation**: Comprehensive analysis statistics
 10. **VarSeq Integration**: Optional VarSeq project creation
 
+### Align and Call Workflow
+
+`pacbio_align_call.workflow.yaml` (**PacBio Align and Call**) runs only the first four stages of the
+singleton workflow, reusing the same tasks: Prepare Directories, pbmm2 Alignment, Merge BAMs and
+DeepVariant. For each sample in the manifest it produces `<sample>.aligned.bam` (+ `.bai`),
+`<sample>.small_variants.vcf.gz` (+ `.tbi`) and `<sample>.small_variants.g.vcf.gz` (+ `.tbi`) in the
+output folder. It takes the same Batch TSV File, Folder Name and Base Output Folder parameters, plus:
+
+- **DeepVariant Container Image** (optional): full image reference used for all DeepVariant steps.
+  Leave blank for the upstream default `google/deepvariant:1.10.0`.
+
+Its default requirements configuration is `32 Cores 64 GB`.
+
 ### Workflow Parameters
 
 - **Batch TSV File**: A TSV file containing a sample manifest with alignment files and their associated samples
@@ -75,7 +88,7 @@ The repository also provides individual tasks that can be run independently:
 
 ### Core Analysis Tasks
 - **pbmm2.task.yaml**: PacBio HiFi read alignment
-- **deepvariant.task.yaml**: High-accuracy variant calling
+- **deepvariant.task.yaml**: High-accuracy variant calling (the container image can be overridden with the optional `deepvariant_image` parameter)
 - **sawfish.task.yaml**: Structural variant detection
 - **trgt.task.yaml**: Tandem repeat genotyping
 - **hiphase.task.yaml**: Variant phasing and haplotagging

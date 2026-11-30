@@ -1,0 +1,149 @@
+name: PacBio Align and Call
+description: Align PacBio HiFi reads with pbmm2 and call small variants with DeepVariant (alignment and small variant calling subset of the PacBio WGS Singleton workflow).
+
+# Subset of pacbio_wgs_singleton.workflow.yaml: the same four leading stages and the same
+# tasks, nothing else. For every sample in the manifest the output folder receives
+#   <sample>.aligned.bam                  + .bai
+#   <sample>.small_variants.vcf.gz        + .tbi
+#   <sample>.small_variants.g.vcf.gz      + .tbi
+# Each task logs its own start time and execution time; the pbmm2 and DeepVariant tasks
+# additionally log the wall time of every WDL call (index build, alignment, make_examples
+# shards, call_variants, postprocess_variants).
+#
+# Rows with failed_target=true in the manifest are still processed by the pbmm2 stage
+# (they produce <sample>.GRCh38.baited_fail_reads.bam) but are not merged or called here.
+# Leave them out of the manifest when only alignment and small variant calling are wanted.
+
+selected_requirements_configuration: 32 Cores 64 GB
+requirements_configurations:
+  - name: 32 Cores 64 GB
+    description: Runs pbmm2 and DeepVariant on a 32-core / 64 GB agent
+  - name: Nominal Genomes
+    description: Standard requirements for typical genome analysis
+  - name: High Depth Genomes
+    description: Requirements for high depth genome sequencing
+
+stages:
+  - name: Prepare Directories
+    description: Prepare output directories
+    task_path: tasks/prepare_directories.task.yaml
+    depends_on: []
+
+    task_parameters:
+      - name: input_tsv
+        label: Batch TSV File
+        type: file
+        pattern_match:
+          - '*.tsv'
+        help: "The batch file containing a list of FASTQ or uBAM (unaligned BAM) files to align and their associated samples (columns: alignment_file, sample_id, failed_target)."
+
+      - name: folder_name
+        label: Folder Name
+        type: string
+        optional: true
+        help: "The name of the output folder. If left blank, the name of the folder containing the batch TSV file will be used."
+
+      - name: base_output_folder
+        label: Base Output Folder
+        type: directory
+        supports_location_mode: 'no_append'
+        persist_key: "pacbio_wgs.base_output_folder"
+        help: "The base output folder, where the output folder will be created."
+
+  - name: pbmm2 Alignment
+    description: Align PacBio HiFi reads to a reference genome using pbmm2 aligner.
+    task_path: tasks/pbmm2.task.yaml
+    depends_on:
+      - Prepare Directories
+
+    batch_file_parameter:
+      label: HiFi Reads Alignment Files TSV
+      path:
+        base_path:
+          type: stage
+          stage: Prepare Directories
+          parameter: input_tsv
+        file: ''
+      help: "The batch file containing a list of FASTQ or uBAM (unaligned BAM) files to align and their associated samples."
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Prepare Directories
+        stage_parameter_expression: "${output_folder}"
+
+      - name: cache_udocker_images
+        label: Cache Udocker Image
+        type: boolean
+        value: true
+
+  - name: Merge BAMs
+    description: Merge BAM files for a given sample.
+    task_path: tasks/merge_bams.task.yaml
+    depends_on:
+      - pbmm2 Alignment
+
+    glob_parameter:
+      label: Input Folder
+      path:
+        type: stage
+        stage: pbmm2 Alignment
+        parameter: output_folder
+      glob_ex: '**/*.*.aligned.bam'
+      output_parameters:
+        - task_parameter_name: sample_id
+          expression: '${2}'
+
+    task_parameters:
+      - name: input_folder
+        label: Input Folder
+        type: stage
+        stage: pbmm2 Alignment
+        stage_parameter_expression: "${output_folder}"
+        supports_location_mode: 'read_only'
+
+      - name: cache_udocker_images
+        label: Cache Udocker Image
+        type: stage
+        stage: pbmm2 Alignment
+        stage_parameter_expression: "${cache_udocker_images}"
+        value: true
+
+  - name: DeepVariant
+    description: Call variants from PacBio HiFi reads using DeepVariant.
+    task_path: tasks/deepvariant.task.yaml
+    depends_on:
+      - Merge BAMs
+
+    glob_parameter:
+      label: Alignment Folder
+      path:
+        type: stage
+        stage: Merge BAMs
+        parameter: input_folder
+      glob_ex: '**/*.aligned.bam'
+      output_parameters:
+        - task_parameter_name: aligned_bam
+          expression: '${0}'
+        - task_parameter_name: sample_id
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Merge BAMs
+        stage_parameter_expression: "${input_folder}"
+
+      - name: cache_udocker_images
+        label: Cache Udocker Image
+        type: stage
+        stage: Merge BAMs
+        stage_parameter_expression: "${cache_udocker_images}"
+
+      - name: deepvariant_image
+        label: DeepVariant Container Image
+        type: string
+        optional: true
+        help: "Full container image reference (registry/repository:tag) for all DeepVariant steps, for example registry.goldenhelix.com/public/deepvariant-gh:1.10.0-gh3. Leave blank for the upstream default, google/deepvariant:1.10.0."
