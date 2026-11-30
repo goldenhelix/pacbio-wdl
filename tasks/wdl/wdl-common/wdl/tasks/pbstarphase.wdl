@@ -99,7 +99,7 @@ task pbstarphase_diplotype {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/pbstarphase@sha256:86aeeb3a9663c22c135d08353de700050e1d268406c1f63832cad5f139cdd390"  # 2.2.0
+    docker: "~{runtime_attributes.container_registry}/pbstarphase:2.2.0_build1"  # 2.2.0
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

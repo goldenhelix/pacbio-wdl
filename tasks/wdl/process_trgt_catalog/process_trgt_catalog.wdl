@@ -188,7 +188,7 @@ task filter_trgt_catalog {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/pb_wdl_base@sha256:03cb3c01937eccc907f8ad71c87b258581504572205fe3f31a657e318f3564ae"  # pb_wdl_base:build4
+    docker: "~{runtime_attributes.container_registry}/pb_wdl_base:build4"  # pb_wdl_base:build4
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

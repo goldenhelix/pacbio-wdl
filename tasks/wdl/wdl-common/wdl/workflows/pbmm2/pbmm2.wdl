@@ -136,7 +136,7 @@ task create_pbmm2_index {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/pbmm2@sha256:86e39aa67fa5d385769d5f119739e8811ce550163e3b9dfc42bd58d1fecdf3a8"  # 26.2.99_build1
+    docker: "~{runtime_attributes.container_registry}/pbmm2:26.2.99_build1"  # 26.2.99_build1
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
@@ -251,7 +251,7 @@ task index_input_bam {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/pbtk@sha256:f27bafa0ae6ffff6170d45a86a5677406320c7866760391f89ebe900a74d2039"  # 3.5.0_build2
+    docker: "~{runtime_attributes.container_registry}/pbtk:3.5.0_build2"  # 3.5.0_build2
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
@@ -369,7 +369,7 @@ task pbmm2_align_wgs {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/pbmm2@sha256:86e39aa67fa5d385769d5f119739e8811ce550163e3b9dfc42bd58d1fecdf3a8"  # 26.2.99_build1
+    docker: "~{runtime_attributes.container_registry}/pbmm2:26.2.99_build1"  # 26.2.99_build1
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

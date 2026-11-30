@@ -80,7 +80,7 @@ task mitorsaw {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/mitorsaw@sha256:9b610f343ae018b21c86977259d91dba587e1f22d7a73e115937e428d3c7adeb"  # 0.2.13
+    docker: "~{runtime_attributes.container_registry}/mitorsaw:0.2.13_build1"  # 0.2.13
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

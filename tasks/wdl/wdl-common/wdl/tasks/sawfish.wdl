@@ -121,7 +121,7 @@ task sawfish_discover {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/sawfish@sha256:0a29c51f60552b28b4c8357ce2760a653e78b7f2a3f2d634231f3f4c840f867b"  # 2.3.1
+    docker: "~{runtime_attributes.container_registry}/sawfish:2.3.1_build1"  # 2.3.1
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
@@ -305,7 +305,7 @@ task sawfish_call {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/sawfish@sha256:0a29c51f60552b28b4c8357ce2760a653e78b7f2a3f2d634231f3f4c840f867b"  # 2.3.1
+    docker: "~{runtime_attributes.container_registry}/sawfish:2.3.1_build1"  # 2.3.1
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

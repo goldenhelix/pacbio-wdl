@@ -125,7 +125,7 @@ task paraphase {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/paraphase@sha256:bf3b6061eb615f7c0f63de9c50edc88ebd5a9f3c7e2414190847ab306900dd79"  # 4.1.0
+    docker: "~{runtime_attributes.container_registry}/paraphase:4.1.0_build1"  # 4.1.0
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

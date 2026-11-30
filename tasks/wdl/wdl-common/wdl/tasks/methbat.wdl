@@ -155,7 +155,7 @@ task methbat_pileup {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/methbat@sha256:281569947c0a6154f9a6bdaa1bb5f1e67dd160ccb49028d3218a49a37a0488fb"  # 1.1.0_build2
+    docker: "~{runtime_attributes.container_registry}/methbat:1.1.0_build2"  # 1.1.0_build2
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
@@ -247,7 +247,7 @@ task methbat_profile {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/methbat@sha256:281569947c0a6154f9a6bdaa1bb5f1e67dd160ccb49028d3218a49a37a0488fb"  # 1.1.0_build2
+    docker: "~{runtime_attributes.container_registry}/methbat:1.1.0_build2"  # 1.1.0_build2
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
@@ -388,7 +388,7 @@ task methbat_report {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/methbat@sha256:281569947c0a6154f9a6bdaa1bb5f1e67dd160ccb49028d3218a49a37a0488fb"  # 1.1.0_build2
+    docker: "~{runtime_attributes.container_registry}/methbat:1.1.0_build2"  # 1.1.0_build2
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

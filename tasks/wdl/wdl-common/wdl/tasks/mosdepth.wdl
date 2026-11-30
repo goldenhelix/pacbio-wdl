@@ -163,7 +163,7 @@ task mosdepth {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/mosdepth@sha256:f4edf52e6a31eb18f1755e8cb90224fec6aa88e4a4353a673b16a89f59cbe822"  # 0.3.14_build1
+    docker: "~{runtime_attributes.container_registry}/mosdepth:0.3.14_build1"  # 0.3.14_build1
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

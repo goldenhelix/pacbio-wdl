@@ -111,7 +111,7 @@ task fibertools_add_nucleosomes {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/fibertools@sha256:bc721a08a447625400efbb152b6be4f0f36cd7b983429f178771fe326fcd3180"  # 0.13.0
+    docker: "~{runtime_attributes.container_registry}/fibertools:0.13.0_build1"  # 0.13.0
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
@@ -280,7 +280,7 @@ task fibertools_pileup {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/fibertools@sha256:bc721a08a447625400efbb152b6be4f0f36cd7b983429f178771fe326fcd3180"  # 0.13.0
+    docker: "~{runtime_attributes.container_registry}/fibertools:0.13.0_build1"  # 0.13.0
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

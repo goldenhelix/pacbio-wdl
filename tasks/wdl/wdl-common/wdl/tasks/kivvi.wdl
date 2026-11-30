@@ -101,7 +101,7 @@ task kivvi_kiv2 {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/kivvi@sha256:9e4a390821ea999af9b3faa483c5f7dce58041c439a35e4af3676f25edecd204"  # 1.1.0
+    docker: "~{runtime_attributes.container_registry}/kivvi:1.1.0_build1"  # 1.1.0
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
@@ -212,7 +212,7 @@ task kivvi_d4z4 {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/kivvi@sha256:9e4a390821ea999af9b3faa483c5f7dce58041c439a35e4af3676f25edecd204"  # 1.1.0
+    docker: "~{runtime_attributes.container_registry}/kivvi:1.1.0_build1"  # 1.1.0
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

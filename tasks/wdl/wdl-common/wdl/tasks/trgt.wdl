@@ -206,7 +206,7 @@ task trgt_genotype {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/trgt@sha256:648aee4a2c9d7371a48e454a7143861a242b853d81ff5453924cc0095d207824"  # 5.1.0_build2
+    docker: "~{runtime_attributes.container_registry}/trgt:5.1.0_build2"  # 5.1.0_build2
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
@@ -305,7 +305,7 @@ task trgt_merge {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/trgt@sha256:648aee4a2c9d7371a48e454a7143861a242b853d81ff5453924cc0095d207824"  # 5.1.0_build2
+    docker: "~{runtime_attributes.container_registry}/trgt:5.1.0_build2"  # 5.1.0_build2
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"

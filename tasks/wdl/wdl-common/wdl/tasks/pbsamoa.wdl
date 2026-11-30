@@ -72,7 +72,7 @@ task pbsamoa_merge {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/pbsamoa@sha256:cf70c89422d63c3a4e4b2ffd912160c3e7481303a211cd6134236fe6e9f9461f"  # 20260811_build1
+    docker: "~{runtime_attributes.container_registry}/pbsamoa:20260811_build1"  # 20260811_build1
     cpu: threads
     memory: "~{mem_gb} GiB"
     disk: "~{disk_size} GB"
