@@ -4,115 +4,192 @@ import "../../structs.wdl"
 
 workflow pbmm2 {
   meta {
-    description: "Align HiFi reads to a reference genome with pbmm2."
+    description: "Align HiFi reads to a reference genome with pbmm2"
+    category: "Utility - Alignment"
+    outputs: {
+      aligned_bams: {
+        description: "Array of aligned BAMs"
+      },
+      aligned_bam_indices: {
+        description: "Array of aligned BAM indices"
+      },
+      msg: {
+        description: "Array of messages"
+      }
+    }
   }
 
   parameter_meta {
     sample_id: {
-      name: "Sample ID"
+      description: "Sample ID"
     }
     bam: {
-      name: "HiFi reads (BAM)"
+      description: "Unaligned BAM"
     }
-    max_reads_per_chunk: {
-      name: "Maximum reads per alignment chunk"
+    use_alignment_chunking: {
+      description: "Whether to split the input BAM into chunks for parallel alignment"
     }
     ref_fasta: {
-      name: "Reference FASTA"
-    }
-    ref_index: {
-      name: "Reference FASTA index"
+      description: "Reference FASTA"
     }
     ref_name: {
-      name: "Reference name"
+      description: "Reference name"
     }
     default_runtime_attributes: {
-      name: "Default runtime attribute structure"
-    }
-    aligned_bams: {
-      name: "Array of aligned BAMs"
-    }
-    aligned_bam_indices: {
-      name: "Array of aligned BAM indices"
-    }
-    msg: {
-      name: "Array of messages"
+      description: "Default runtime attribute structure"
     }
   }
 
   input {
     String sample_id
     File bam
-
-    Int max_reads_per_chunk
-
+    Boolean use_alignment_chunking = true
     File ref_fasta
-    File ref_index
     String ref_name
-
     RuntimeAttributes default_runtime_attributes
   }
 
-  call split_input_bam {
-    input:
-      bam = bam,
-      max_reads_per_chunk = max_reads_per_chunk,
-      runtime_attributes = default_runtime_attributes
+  call create_pbmm2_index { input:
+    ref_fasta = ref_fasta,
+    runtime_attributes = default_runtime_attributes
   }
 
-  scatter (chunk in if (length(split_input_bam.chunks) > 0) then split_input_bam.chunks else [bam] ) {
-    call pbmm2_align_wgs {
-      input:
-        sample_id = sample_id,
-        bam = chunk,
-        ref_fasta = ref_fasta,
-        ref_index = ref_index,
-        ref_name = ref_name,
-        runtime_attributes = default_runtime_attributes
+  call index_input_bam { input:
+    bam = bam,
+    use_alignment_chunking = use_alignment_chunking,
+    runtime_attributes = default_runtime_attributes
+  }
+
+  scatter (chunk_index in if (index_input_bam.num_chunks > 0)
+    then range(index_input_bam.num_chunks)
+    else [-1]) {
+    call pbmm2_align_wgs { input:
+      sample_id = sample_id,
+      bam = bam,
+      pbindex = index_input_bam.pbindex,
+      pbmm2_index = create_pbmm2_index.index,
+      ref_name = ref_name,
+      chunk_index = chunk_index + 1,  # wdl is 0-indexed, pbmm2 chunking is 1-indexed
+      num_chunks = index_input_bam.num_chunks,
+      runtime_attributes = default_runtime_attributes
     }
   }
 
   output {
-    Array[File] aligned_bams        = pbmm2_align_wgs.aligned_bam
+    Array[File] aligned_bams = pbmm2_align_wgs.aligned_bam
     Array[File] aligned_bam_indices = pbmm2_align_wgs.aligned_bam_index
-    Array[String] msg               = split_input_bam.msg
+    Array[String] msg = index_input_bam.msg
   }
 }
 
-task split_input_bam {
+task create_pbmm2_index {
   meta {
-    description: "Split HiFi uBAM into chunks of a max size."
+    description: "Create a pbmm2 index for a reference genome"
+    outputs: {
+      index: {
+        description: "pbmm2 reference index"
+      }
+    }
+  }
+
+  parameter_meta {
+    ref_fasta: {
+      description: "Reference FASTA"
+    }
+    threads: {
+      description: "Number of threads to use"
+    }
+    mem_gb: {
+      description: "Memory to use in GiB"
+    }
+    runtime_attributes: {
+      description: "Runtime attribute structure"
+    }
+  }
+
+  input {
+    File ref_fasta
+    Int threads = 8
+    Int mem_gb = 32
+    RuntimeAttributes runtime_attributes
+  }
+
+  Int disk_size = ceil(size(ref_fasta, "GB") + 20)
+
+  command <<<
+    set -euo pipefail
+
+    ln --symbolic --verbose "~{ref_fasta}" .
+
+    pbmm2 --version
+
+    pbmm2 index \
+      --num-threads ~{threads} \
+      --log-level INFO \
+      --preset HIFI \
+      "~{basename(ref_fasta)}" \
+      "~{basename(ref_fasta, ".fasta")}.mmi"
+  >>>
+
+  output {
+    File index = "~{basename(ref_fasta, ".fasta")}.mmi"
+  }
+
+  runtime {
+    docker: "~{runtime_attributes.container_registry}/pbmm2@sha256:86e39aa67fa5d385769d5f119739e8811ce550163e3b9dfc42bd58d1fecdf3a8"  # 26.2.99_build1
+    cpu: threads
+    memory: "~{mem_gb} GiB"
+    disk: "~{disk_size} GB"
+    disks: "local-disk ~{disk_size} SSD"
+    preemptible: runtime_attributes.preemptible_tries
+    maxRetries: runtime_attributes.max_retries
+    zones: runtime_attributes.zones
+    cpuPlatform: runtime_attributes.cpuPlatform
+  }
+}
+
+task index_input_bam {
+  meta {
+    description: "Split HiFi uBAM into chunks of a max size"
+    outputs: {
+      pbindex: {
+        description: "pbindex for the input BAM"
+      },
+      num_chunks: {
+        description: "Number of BAM chunks"
+      },
+      msg: {
+        description: "Array of messages"
+      }
+    }
   }
 
   parameter_meta {
     bam: {
-      name: "HiFi reads (BAM)"
+      description: "HiFi reads (BAM)"
     }
-    max_reads_per_chunk: {
-      name: "Maximum reads per chunk"
+    use_alignment_chunking: {
+      description: "Whether to split the input BAM into chunks for parallel alignment"
+    }
+    threads: {
+      description: "Number of threads to use"
+    }
+    mem_gb: {
+      description: "Memory to use in GiB"
     }
     runtime_attributes: {
-      name: "Runtime attribute structure"
-    }
-    chunks: {
-      name: "Split BAMs"
-    }
-    msg: {
-      name: "Array of messages"
+      description: "Runtime attribute structure"
     }
   }
 
   input {
     File bam
-    Int max_reads_per_chunk
-
+    Boolean use_alignment_chunking
+    Int threads = 16
+    Int mem_gb = 32
     RuntimeAttributes runtime_attributes
   }
 
-  String movie = basename(basename(basename(basename(basename(bam, ".fastq.gz"), ".fq.gz"), ".fastq"), ".fq"), ".bam")
-
-  Int threads   = 16
-  Int mem_gb    = 32
   Int disk_size = ceil(size(bam, "GB") * 3 + 20)
 
   command <<<
@@ -120,7 +197,7 @@ task split_input_bam {
 
     touch messages.txt
 
-    INBAM="~{bam}"
+    ln --symbolic --verbose "~{bam}" .
 
     # Check for presence of alignment, basemod, and kinetics tags
     cat << EOF > detect_bam_tags.py
@@ -139,79 +216,48 @@ task split_input_bam {
       output['base_modification'] = bool(unique_tags & {'MM', 'ML', 'Mm', 'Ml'})
       output['aligned'] = aligned
       return output
-    print(json.dumps(check_bam_file('~{bam}', 10000)))
+    print(json.dumps(check_bam_file('~{basename(bam)}', 10000)))
     EOF
 
     read -r kinetics base_modification aligned <<< "$(python3 ./detect_bam_tags.py | jq -r '. | [.kinetics, .base_modification, .aligned] | @tsv')"
 
-    if [ "$aligned" = true ]; then
-      echo "Input ~{basename(bam)} is already aligned.  Alignments and haplotype tags will be stripped." >> messages.txt
+    if [ "${aligned}" = true ]; then
+      echo "Input ~{basename(bam)} is already aligned.  Alignments and haplotype tags will be stripped, and chunking will be disabled." >> messages.txt
     fi
 
-    if [ "$base_modification" = false ]; then
+    if [ "${base_modification}" = false ]; then
       echo "Input ~{basename(bam)} does not contain base modification tags.  5mCpG pileups will not be generated." >> messages.txt
     fi
 
-    if [ "$kinetics" = true ]; then
+    if [ "${kinetics}" = true ]; then
       echo "Input ~{basename(bam)} contains consensus kinetics tags. Kinetics will be stripped from the output." >> messages.txt
     fi
 
-    # reset BAM and strip kinetics/haplotype tags if present
-    if [ "$aligned" = true ] || [ "$kinetics" = true ]; then
-      samtools --version
-      samtools reset \
-        ~{if threads > 1 then "-@ " + (threads - 1) else ""} \
-        --remove-tag fi,ri,fp,rp,ip,pw,HP,PS,PC \
-        -o ~{movie}.reset.bam \
-        ~{bam}
-        INBAM=~{movie}.reset.bam
-    fi
+    echo 0 > chunks.txt  # sentinel value for no chunking
 
-    # if chunking is desired, index the input BAM and list ZMWs
-    if [ "~{max_reads_per_chunk}" -gt "1" ]; then
+    # if chunking is desired, index the input BAM
+    if [ "~{use_alignment_chunking}" = "true" ] && [ "${aligned}" = "false" ]; then
       pbindex --version
-      pbindex --num-threads ~{threads} $INBAM
+      pbindex --num-threads ~{threads} "~{basename(bam)}"
 
-      zmwfilter --version
-      zmwfilter --num-threads ~{threads} --show-all $INBAM > ~{movie}.zmws.txt
-
-      read -r n_records <<< "$(wc -l ~{movie}.zmws.txt | cut -f1 -d' ')"
-
-      # if the number of ZMWs is greater than the chunk size, split the input BAM
-      if [ "$n_records" -gt "~{max_reads_per_chunk}" ]; then
-        split --version
-        split \
-          --verbose \
-          --lines=~{max_reads_per_chunk} \
-          --numeric-suffixes \
-          ~{movie}.zmws.txt \
-          chunk_
-
-        parallel --version
-        # shellcheck disable=SC2012
-        ls chunk_* | parallel -v -j ~{threads} \
-          zmwfilter --num-threads 1 --include {} $INBAM ~{movie}.{}.bam
-
-        # if the input BAM was reset, remove so that it is not included in the output
-        rm --force --verbose ~{movie}.reset.bam
-      fi
+      echo 16 > chunks.txt
     fi
   >>>
 
   output {
-    Array[File] chunks = glob("~{movie}.*.bam")
-    Array[String] msg  = read_lines("messages.txt")
+    File? pbindex = "~{basename(bam)}.pbi"
+    Int num_chunks = read_int("chunks.txt")
+    Array[String] msg = read_lines("messages.txt")
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/pbtk:3.5.0_build1"
+    docker: "~{runtime_attributes.container_registry}/pbtk@sha256:f27bafa0ae6ffff6170d45a86a5677406320c7866760391f89ebe900a74d2039"  # 3.5.0_build2
     cpu: threads
-    memory: mem_gb + " GiB"
-    disk: disk_size + " GB"
-    disks: "local-disk " + disk_size + " HDD"
+    memory: "~{mem_gb} GiB"
+    disk: "~{disk_size} GB"
+    disks: "local-disk ~{disk_size} SSD"
     preemptible: runtime_attributes.preemptible_tries
     maxRetries: runtime_attributes.max_retries
-    awsBatchRetryAttempts: runtime_attributes.max_retries  # !UnknownRuntimeKey
     zones: runtime_attributes.zones
     cpuPlatform: runtime_attributes.cpuPlatform
   }
@@ -219,101 +265,119 @@ task split_input_bam {
 
 task pbmm2_align_wgs {
   meta {
-    description: "Align HiFi reads to a reference genome with pbmm2."
+    description: "Align HiFi reads to a reference genome with pbmm2"
+    outputs: {
+      aligned_bam: {
+        description: "Aligned BAM"
+      },
+      aligned_bam_index: {
+        description: "Aligned BAM index"
+      }
+    }
   }
 
   parameter_meta {
     sample_id: {
-      name: "Sample ID"
+      description: "Sample ID"
     }
     bam: {
-      name: "HiFi reads (BAM)"
+      description: "Unaligned BAM"
     }
-    ref_fasta: {
-      name: "Reference FASTA"
+    pbindex: {
+      description: "pbindex for the input BAM"
     }
-    ref_index: {
-      name: "Reference FASTA index"
+    pbmm2_index: {
+      description: "pbmm2 reference index"
     }
     ref_name: {
-      name: "Reference name"
+      description: "Reference name"
     }
     strip_kinetics: {
-      name: "Strip kinetics tags"
+      description: "Strip kinetics tags"
     }
     keep_unmapped: {
-      name: "Keep unmapped reads"
+      description: "Keep unmapped reads"
     }
     min_length: {
-      name: " Minimum mapped read length in basepairs."
+      description: "Minimum mapped read length in basepairs"
+    }
+    threads: {
+      description: "Number of threads to use"
+    }
+    mem_gb: {
+      description: "Memory to use in GiB"
+    }
+    chunk_index: {
+      description: "Chunk index for parallel alignment"
+    }
+    num_chunks: {
+      description: "Total number of chunks for parallel alignment"
     }
     runtime_attributes: {
-      name: "Runtime attribute structure"
-    }
-    aligned_bam: {
-      name: "Aligned BAM"
-    }
-    aligned_bam_index: {
-      name: "Aligned BAM index"
+      description: "Runtime attribute structure"
     }
   }
 
   input {
     String sample_id
     File bam
-
-    File ref_fasta
-    File ref_index
+    File? pbindex
+    File pbmm2_index
     String ref_name
-
     Boolean strip_kinetics = true
-    Boolean keep_unmapped  = true
-    Int     min_length     = 50
-
+    Boolean keep_unmapped = true
+    Int min_length = 50
+    Int threads = 32
+    Int mem_gb = 64
+    Int chunk_index = 0
+    Int num_chunks = 1
     RuntimeAttributes runtime_attributes
   }
 
-  Int threads   = 32
-  Int mem_gb    = ceil(threads * 4)
-  Int disk_size = ceil(size(bam, "GB") * 2 + size(ref_fasta, "GB") + 70)
+  Int disk_size = ceil(size(bam, "GB") * 2 + size(pbmm2_index, "GB") + 70)
 
-  String movie = basename(basename(basename(basename(basename(bam, ".fastq.gz"), ".fq.gz"), ".fastq"), ".fq"), ".bam")
+  Boolean use_chunking = chunk_index > 0
+  String movie = basename(bam, ".bam")
 
   command <<<
     set -euo pipefail
 
-    pbmm2 --version
+    ln --symbolic --verbose "~{bam}" "~{pbmm2_index}" .
+    ~{if (defined(pbindex)) then "ln --symbolic --verbose ~{pbindex} ~{basename(bam)}.pbi" else ""}
 
+    pbmm2 --version
     pbmm2 align \
       --num-threads ~{threads} \
       --sort-memory 4G \
       --preset HIFI \
-      --sample ~{sample_id} \
+      --sample "~{sample_id}" \
       --log-level INFO \
       --sort \
-      ~{true='--strip' false='' strip_kinetics} \
-      ~{true='--unmapped' false='' keep_unmapped} \
+      --strip-tags HP,PS,PC \
+      ~{true="--strip" false="" strip_kinetics} \
+      ~{true="--unmapped" false="" keep_unmapped} \
       --min-length ~{min_length} \
-      ~{ref_fasta} \
-      ~{bam} \
-      ~{sample_id}.~{movie}.~{ref_name}.aligned.bam
+      ~{if (use_chunking) then "--chunk '" + chunk_index + "/" + num_chunks + "' --chunk-mode scatter" else ""} \
+      "~{basename(pbmm2_index)}" \
+      "~{basename(bam)}" \
+      "~{sample_id}.~{movie}.chunk_~{chunk_index}.~{ref_name}.aligned.bam"
   >>>
 
   output {
-    File aligned_bam       = "~{sample_id}.~{movie}.~{ref_name}.aligned.bam"
-    File aligned_bam_index = "~{sample_id}.~{movie}.~{ref_name}.aligned.bam.bai"
+    File aligned_bam = "~{sample_id}.~{movie}.chunk_~{chunk_index}.~{ref_name}.aligned.bam"
+    File aligned_bam_index = "~{sample_id}.~{movie}.chunk_~{chunk_index}.~{ref_name}.aligned.bam.bai"
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/pbmm2:1.17.0_build1"
+    docker: "~{runtime_attributes.container_registry}/pbmm2@sha256:86e39aa67fa5d385769d5f119739e8811ce550163e3b9dfc42bd58d1fecdf3a8"  # 26.2.99_build1
     cpu: threads
-    memory: mem_gb + " GiB"
-    disk: disk_size + " GB"
-    disks: "local-disk " + disk_size + " HDD"
+    memory: "~{mem_gb} GiB"
+    disk: "~{disk_size} GB"
+    disks: "local-disk ~{disk_size} SSD"
     preemptible: runtime_attributes.preemptible_tries
     maxRetries: runtime_attributes.max_retries
-    awsBatchRetryAttempts: runtime_attributes.max_retries  # !UnknownRuntimeKey
     zones: runtime_attributes.zones
     cpuPlatform: runtime_attributes.cpuPlatform
   }
 }
+

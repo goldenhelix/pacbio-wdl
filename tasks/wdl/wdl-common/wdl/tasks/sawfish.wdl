@@ -4,89 +4,87 @@ import "../structs.wdl"
 
 task sawfish_discover {
   meta {
-    description: "Discover structural variant signatures with sawfish."
+    description: "Discover structural variant signatures with Sawfish"
+    outputs: {
+      discover_tar: {
+        description: "Tarballed intermediate output of sawfish discover"
+      },
+      msg: {
+        description: "Array of messages"
+      }
+    }
   }
 
   parameter_meta {
     sample_id: {
-      name: "Sample ID"
+      description: "Sample ID"
     }
     sex: {
-      name: "Sample sex",
-      choices: ["MALE", "FEMALE"]
+      description: "Sample sex",
+      choices: [
+        "MALE",
+        "FEMALE"
+      ]
     }
     aligned_bam: {
-      name: "Aligned BAM"
+      description: "Aligned BAM"
     }
     aligned_bam_index: {
-      name: "Aligned BAM index"
+      description: "Aligned BAM index"
     }
     ref_fasta: {
-      name: "Reference FASTA"
+      description: "Reference FASTA"
     }
     ref_index: {
-      name: "Reference FASTA index"
+      description: "Reference FASTA index"
     }
     exclude_bed: {
-      name: "Regions to exclude from CNV calls"
+      description: "Regions to exclude from CNV calls"
     }
     exclude_bed_index: {
-      name: "Regions to exclude from CNV calls (index)"
+      description: "Regions to exclude from CNV calls (index)"
     }
     expected_male_bed: {
-      name: "Expected CN BED for sample with XY karyotype"
+      description: "Expected CN BED for sample with XY karyotype"
     }
     expected_female_bed: {
-      name: "Expected CN BED for sample with XX karyotype"
-    }
-    small_variant_vcf: {
-      name: "Small variant VCF"
-    }
-    small_variant_vcf_index: {
-      name: "Small variant VCF index"
+      description: "Expected CN BED for sample with XX karyotype"
     }
     out_prefix: {
-      name: "Output prefix"
+      description: "Output prefix"
+    }
+    threads: {
+      description: "Number of threads to use"
+    }
+    mem_gb: {
+      description: "Memory to use in GiB"
     }
     runtime_attributes: {
-      name: "Runtime attribute structure"
-    }
-    discover_tar: {
-      name: "Tarballed output of sawfish discover"
-    }
-    msg: {
-      name: "Array of messages"
+      description: "Runtime attribute structure"
     }
   }
 
   input {
     String sample_id
     String? sex
-
     File aligned_bam
     File aligned_bam_index
-
     File ref_fasta
     File ref_index
-
     File exclude_bed
     File exclude_bed_index
-
     File expected_male_bed
     File expected_female_bed
-
-    File small_variant_vcf
-    File small_variant_vcf_index
-
     String out_prefix
-
+    Int threads = 32
+    Int mem_gb = 32
     RuntimeAttributes runtime_attributes
   }
 
-  File expected_bed = if select_first([sex, "FEMALE"]) == "MALE" then expected_male_bed else expected_female_bed
+  File expected_bed = if select_first([sex, "FEMALE"]) == "MALE"
+    then expected_male_bed
+    else expected_female_bed
 
-  Int threads   = 16
-  Int mem_gb    = threads * 8
   Int disk_size = ceil(size(aligned_bam, "GB") * 2 + size(ref_fasta, "GB") + 20)
 
   command <<<
@@ -95,29 +93,26 @@ task sawfish_discover {
     touch messages.txt
 
     if [ "~{defined(sex)}" != "true" ]; then
-      echo "Sex is not defined for ~{sample_id}.  Defaulting to karyotype XX for sawfish."} >> messages.txt
+      echo "Sex is not defined for ~{sample_id}.  Defaulting to karyotype XX for sawfish." >> messages.txt
     fi
 
-    # sawfish stores relative filepaths of input files in the output directory
-    # symlink input files into the working directory
-    for i in ~{aligned_bam} ~{aligned_bam_index} ~{ref_fasta} ~{ref_index}; do
-      ln --symbolic $i .
-    done
+    ln --symbolic --verbose "~{aligned_bam}" "~{aligned_bam_index}" .
+    ln --symbolic --verbose "~{ref_fasta}" "~{ref_index}" .
+    ln --symbolic --verbose "~{exclude_bed}" "~{exclude_bed_index}" .
+    ln --symbolic --verbose "~{expected_bed}" .
 
     sawfish --version
-
     sawfish discover \
       --threads ~{threads} \
       --disable-path-canonicalization \
-      --ref ~{basename(ref_fasta)} \
-      --bam ~{basename(aligned_bam)} \
-      --expected-cn ~{expected_bed} \
-      --cnv-excluded-regions ~{exclude_bed} \
-      --maf ~{small_variant_vcf} \
-      --output-dir ~{out_prefix}
+      --ref "~{basename(ref_fasta)}" \
+      --bam "~{basename(aligned_bam)}" \
+      --expected-cn "~{basename(expected_bed)}" \
+      --cnv-excluded-regions "~{basename(exclude_bed)}" \
+      --output-dir "~{out_prefix}"
 
-    tar --create --verbose --file ~{out_prefix}.tar ~{out_prefix}
-    rm --recursive --force --verbose ~{out_prefix}
+    tar --create --verbose --file "~{out_prefix}.tar" "~{out_prefix}"
+    rm --recursive --force --verbose "~{out_prefix}"
   >>>
 
   output {
@@ -126,14 +121,13 @@ task sawfish_discover {
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/sawfish:2.1.1_build1"
+    docker: "~{runtime_attributes.container_registry}/sawfish@sha256:0a29c51f60552b28b4c8357ce2760a653e78b7f2a3f2d634231f3f4c840f867b"  # 2.3.1
     cpu: threads
-    memory: mem_gb + " GiB"
-    disk: disk_size + " GB"
-    disks: "local-disk " + disk_size + " HDD"
+    memory: "~{mem_gb} GiB"
+    disk: "~{disk_size} GB"
+    disks: "local-disk ~{disk_size} SSD"
     preemptible: runtime_attributes.preemptible_tries
     maxRetries: runtime_attributes.max_retries
-    awsBatchRetryAttempts: runtime_attributes.max_retries  # !UnknownRuntimeKey
     zones: runtime_attributes.zones
     cpuPlatform: runtime_attributes.cpuPlatform
   }
@@ -141,83 +135,98 @@ task sawfish_discover {
 
 task sawfish_call {
   meta {
-    description: "Call structural variants from signatures with sawfish call."
+    description: "Call structural variants from signatures with sawfish call"
+    outputs: {
+      vcf: {
+        description: "Structural variant VCF"
+      },
+      vcf_index: {
+        description: "Structural variant VCF index"
+      },
+      supporting_reads: {
+        description: "Supporting reads for structural variants"
+      },
+      copynum_bedgraph: {
+        description: "CNV copy number BEDGraph"
+      },
+      depth_bw: {
+        description: "CNV depth BigWig"
+      },
+      gc_bias_corrected_depth_bw: {
+        description: "CNV GC-bias corrected depth BigWig"
+      },
+      copynum_summary: {
+        description: "CNV copy number summary JSON"
+      }
+    }
   }
 
   parameter_meta {
     sample_ids: {
-      name: "Sample IDs"
+      description: "Sample IDs"
     }
     discover_tars: {
-      name: "Tarballed output of sawfish discover"
+      description: "Tarballed intermediate output of sawfish discover"
     }
     aligned_bams: {
-      name: "Aligned BAMs"
+      description: "Aligned BAMs"
     }
     aligned_bam_indices: {
-      name: "Aligned BAM indices"
+      description: "Aligned BAM indices"
     }
     ref_fasta: {
-      name: "Reference FASTA"
+      description: "Reference FASTA"
     }
     ref_index: {
-      name: "Reference FASTA index"
+      description: "Reference FASTA index"
     }
     out_prefix: {
-      name: "Output prefix"
+      description: "Output prefix"
     }
     report_supporting_reads: {
-      name: "Report supporting reads"
+      description: "Report supporting reads"
+    }
+    copynum_bedgraph_names: {
+      description: "CNV copy number BEDGraph output filenames"
+    }
+    depth_bw_names: {
+      description: "CNV depth BigWig output filenames"
+    }
+    gc_bias_corrected_depth_bw_names: {
+      description: "CNV GC-bias corrected depth BigWig output filenames"
+    }
+    copynum_summary_names: {
+      description: "CNV copy number summary JSON output filenames"
+    }
+    threads: {
+      description: "Number of threads to use"
+    }
+    mem_gb: {
+      description: "Memory to use in GiB"
     }
     runtime_attributes: {
-      name: "Runtime attribute structure"
-    }
-    vcf: {
-      name: "Structural variant VCF"
-    }
-    vcf_index: {
-      name: "Structural variant VCF index"
-    }
-    supporting_reads: {
-      name: "Supporting reads JSON"
-    }
-    copynum_bedgraph: {
-      name: "Copy number bedgraph"
-    }
-    depth_bw: {
-      name: "Depth bigWig"
-    }
-    gc_bias_corrected_depth_bw: {
-      name: "GC bias corrected depth bigWig"
-    }
-    maf_bw: {
-      name: "MAF bigWig"
-    }
-    copynum_summary: {
-      name: "Copy number summary JSON"
+      description: "Runtime attribute structure"
     }
   }
 
   input {
     Array[String] sample_ids
-
     Array[File] discover_tars
-
     Array[File] aligned_bams
     Array[File] aligned_bam_indices
-
     File ref_fasta
     File ref_index
-
     String out_prefix
-
     Boolean report_supporting_reads = true
-
+    Array[String] copynum_bedgraph_names
+    Array[String] depth_bw_names
+    Array[String] gc_bias_corrected_depth_bw_names
+    Array[String] copynum_summary_names
+    Int threads = 32
+    Int mem_gb = 32
     RuntimeAttributes runtime_attributes
   }
 
-  Int threads   = 16
-  Int mem_gb    = threads * 2
   Int disk_size = ceil(size(aligned_bams, "GB") + size(ref_fasta, "GB") + (size(discover_tars, "GB")) * 2 + 20)
 
   command <<<
@@ -225,9 +234,10 @@ task sawfish_call {
 
     # sawfish stores relative filepaths of input files in the output directory
     # symlink input files into the working directory
-    for i in ~{sep=" " aligned_bams} ~{sep=" " aligned_bam_indices} ~{ref_fasta} ~{ref_index}; do
-      ln --symbolic $i .
+    for i in ~{sep=" " aligned_bams} ~{sep=" " aligned_bam_indices}; do
+      ln --symbolic --verbose "${i}" .
     done
+    ln --symbolic --verbose "~{ref_fasta}" "~{ref_index}" .
 
     # unpack sawfish discover output
     # add the dir names to the SAMPLES list
@@ -236,9 +246,9 @@ task sawfish_call {
 
     while read -r discover_tar || [[ -n "${discover_tar}" ]]; do
       sampledir=$(basename -s .tar "${discover_tar}")
-      SAMPLES+=("$sampledir")
+      SAMPLES+=("${sampledir}")
       tar --no-same-owner --extract --verbose --file "${discover_tar}"
-    done < ~{write_lines(discover_tars)}
+    done < "~{write_lines(discover_tars)}"
 
     sawfish --version
 
@@ -247,39 +257,37 @@ task sawfish_call {
       --threads ~{threads} \
       ~{if report_supporting_reads then "--report-supporting-reads" else ""} \
       ${SAMPLES[@]/#/$PREFIX} \
-      --output-dir ~{out_prefix}
+      --output-dir "~{out_prefix}"
 
     # sawshark annotation
     sawshark \
-      --threads ~{(threads / 2)} \
-      --vcf ~{out_prefix}/genotyped.sv.vcf.gz \
+      ~{if threads > 1 then "--threads '" + ceil(threads / 2) + "'" else ""} \
+      --vcf "~{out_prefix}/genotyped.sv.vcf.gz" \
     | bcftools view - \
-      --threads ~{(threads / 2) - 1} \
+      ~{if (threads - ceil(threads / 2)) > 1 then "--threads '" + (threads - ceil(threads / 2) - 1) + "'" else ""} \
       --output-type z \
-      --output ~{out_prefix}.structural_variants.vcf.gz
-    bcftools index --tbi \
-      ~{if threads > 1 then "--threads " + (threads - 1) else ""} \
-      ~{out_prefix}.structural_variants.vcf.gz
+      --write-index=tbi \
+      --output "~{out_prefix}.vcf.gz"
 
     # rename the output files to be more informative
-    mv --verbose ~{out_prefix}/supporting_reads.json.gz ~{out_prefix}.supporting_reads.json.gz
-    touch copynum_bedgraph.list depth_bw.list maf_bw.list
+    # sawfish only writes supporting_reads.json.gz when
+    # --report-supporting-reads was passed above.
+    ~{if report_supporting_reads then "mv --verbose '" + out_prefix + "/supporting_reads.json.gz' '" + out_prefix + ".supporting_reads.json.gz'" else ""}
+
     for sample_id in ~{sep=" " sample_ids}; do
       if [ "~{length(sample_ids)}" -gt 1 ]; then
         PREFIX="${sample_id}.~{out_prefix}"
       else
         PREFIX="~{out_prefix}"
       fi
-      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/copynum.bedgraph ${PREFIX}.copynum.bedgraph \
-      && echo ${PREFIX}.copynum.bedgraph >> copynum_bedgraph.list
-      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/depth.bw ${PREFIX}.depth.bw \
-      && echo ${PREFIX}.depth.bw >> depth_bw.list
-      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/gc_bias_corrected_depth.bw ${PREFIX}.gc_bias_corrected_depth.bw \
-      && echo ${PREFIX}.gc_bias_corrected_depth.bw >> gc_bias_corrected_depth.bw.list
-      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/maf.bw ${PREFIX}.maf.bw \
-      && echo ${PREFIX}.maf.bw >> maf_bw.list
-      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/copynum.summary.json ${PREFIX}.copynum.summary.json \
-      && echo ${PREFIX}.copynum.summary.json >> copynum_summary.list
+      # shellcheck disable=SC2086
+      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/copynum.bedgraph "${PREFIX}.copynum.bedgraph"
+      # shellcheck disable=SC2086
+      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/depth.bw "${PREFIX}.depth.bw"
+      # shellcheck disable=SC2086
+      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/gc_bias_corrected_depth.bw "${PREFIX}.gc_bias_corrected_depth.bw"
+      # shellcheck disable=SC2086
+      mv --verbose ~{out_prefix}/samples/sample????_${sample_id}/copynum.summary.json "${PREFIX}.copynum.summary.json"
     done
 
     # shellcheck disable=SC2086,SC2048
@@ -287,26 +295,25 @@ task sawfish_call {
   >>>
 
   output {
-    File  vcf                              = "~{out_prefix}.structural_variants.vcf.gz"
-    File  vcf_index                        = "~{out_prefix}.structural_variants.vcf.gz.tbi"
-    File? supporting_reads                 = "~{out_prefix}.supporting_reads.json.gz"
-    Array[File] copynum_bedgraph           = read_lines("copynum_bedgraph.list")
-    Array[File] depth_bw                   = read_lines("depth_bw.list")
-    Array[File] gc_bias_corrected_depth_bw = read_lines("gc_bias_corrected_depth.bw.list")
-    Array[File] maf_bw                     = read_lines("maf_bw.list")
-    Array[File] copynum_summary            = read_lines("copynum_summary.list")
+    File vcf = "~{out_prefix}.vcf.gz"
+    File vcf_index = "~{out_prefix}.vcf.gz.tbi"
+    File? supporting_reads = "~{out_prefix}.supporting_reads.json.gz"
+    Array[File] copynum_bedgraph = copynum_bedgraph_names
+    Array[File] depth_bw = depth_bw_names
+    Array[File] gc_bias_corrected_depth_bw = gc_bias_corrected_depth_bw_names
+    Array[File] copynum_summary = copynum_summary_names
   }
 
   runtime {
-    docker: "~{runtime_attributes.container_registry}/sawfish:2.1.1_build1"
+    docker: "~{runtime_attributes.container_registry}/sawfish@sha256:0a29c51f60552b28b4c8357ce2760a653e78b7f2a3f2d634231f3f4c840f867b"  # 2.3.1
     cpu: threads
-    memory: mem_gb + " GiB"
-    disk: disk_size + " GB"
-    disks: "local-disk " + disk_size + " HDD"
+    memory: "~{mem_gb} GiB"
+    disk: "~{disk_size} GB"
+    disks: "local-disk ~{disk_size} SSD"
     preemptible: runtime_attributes.preemptible_tries
     maxRetries: runtime_attributes.max_retries
-    awsBatchRetryAttempts: runtime_attributes.max_retries  # !UnknownRuntimeKey
     zones: runtime_attributes.zones
     cpuPlatform: runtime_attributes.cpuPlatform
   }
 }
+
