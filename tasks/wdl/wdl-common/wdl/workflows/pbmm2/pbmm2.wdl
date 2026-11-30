@@ -337,7 +337,8 @@ task pbmm2_align_wgs {
   Int disk_size = ceil(size(bam, "GB") * 2 + size(pbmm2_index, "GB") + 70)
 
   Boolean use_chunking = chunk_index > 0
-  String movie = basename(bam, ".bam")
+  # Changed by GHI: also strip FASTQ extensions so FASTQ inputs produce clean output names
+  String movie = basename(basename(basename(basename(basename(bam, ".fastq.gz"), ".fq.gz"), ".fastq"), ".fq"), ".bam")
 
   command <<<
     set -euo pipefail

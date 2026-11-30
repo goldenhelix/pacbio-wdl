@@ -92,10 +92,10 @@ task mosdepth {
       "~{basename(aligned_bam)}"
 
     # normalize output names
-    if [ ! -f "~{sample_id}.~{ref_name}.mosdepth.summary.txt" ]; then
-      mv --verbose "~{out_prefix}.mosdepth.summary.txt" "~{sample_id}.~{ref_name}.mosdepth.summary.txt"
-      mv --verbose "~{out_prefix}.regions.bed.gz" "~{sample_id}.~{ref_name}.mosdepth.regions.bed.gz"
-      mv --verbose "~{out_prefix}.regions.bed.gz.csi" "~{sample_id}.~{ref_name}.mosdepth.regions.bed.gz.csi"
+    if [ ! -f "~{sample_id}.mosdepth.summary.txt" ]; then
+      mv --verbose "~{out_prefix}.mosdepth.summary.txt" "~{sample_id}.mosdepth.summary.txt"
+      mv --verbose "~{out_prefix}.regions.bed.gz" "~{sample_id}.mosdepth.regions.bed.gz"
+      mv --verbose "~{out_prefix}.regions.bed.gz.csi" "~{sample_id}.mosdepth.regions.bed.gz.csi"
     fi
 
     # plot depth distribution
@@ -104,7 +104,7 @@ task mosdepth {
     matplotlib.use('Agg')
     sns.set_theme(style='darkgrid')
     df = pd.read_csv(
-      '~{sample_id}.~{ref_name}.mosdepth.regions.bed.gz',
+      '~{sample_id}.mosdepth.regions.bed.gz',
       sep='\t',
       names=['chr', 'start', 'end', 'depth'],
       usecols=['depth'],
@@ -124,7 +124,7 @@ task mosdepth {
     axs[1].set_ylabel('Proportion ≥ depth')
     plt.suptitle('~{sample_id}.~{ref_name}\nAligned depth distribution')
     fig.tight_layout()
-    plt.savefig('~{sample_id}.~{ref_name}.mosdepth.depth_distribution.png'); plt.close();
+    plt.savefig('~{sample_id}.mosdepth.depth_distribution.png'); plt.close();
     EOF
 
     python3 ./plot_depth_distribution.py
@@ -132,7 +132,7 @@ task mosdepth {
     # get the mean depth
     cat << EOF > get_mean_depth.py
     import pandas as pd
-    df = pd.read_csv('~{sample_id}.~{ref_name}.mosdepth.summary.txt', sep='\t')
+    df = pd.read_csv('~{sample_id}.mosdepth.summary.txt', sep='\t')
     print(df[df['chrom'] == 'total']['mean'].values[0])
     EOF
 
@@ -141,7 +141,7 @@ task mosdepth {
     # infer the sex from normalized chrY depth
     cat << EOF > infer_chrY.py
     import pandas as pd
-    df = pd.read_csv('~{sample_id}.~{ref_name}.mosdepth.summary.txt', sep='\t')
+    df = pd.read_csv('~{sample_id}.mosdepth.summary.txt', sep='\t')
     chrA_depth = df[df['chrom'].str.match(r'^(chr)?\d{1,2}$')]['mean'].mean()
     chrY_depth = df[df['chrom'].str.match(r'^(chr)?Y$')]['mean'].mean()
     if chrA_depth == 0:
@@ -154,10 +154,10 @@ task mosdepth {
   >>>
 
   output {
-    File summary = "~{sample_id}.~{ref_name}.mosdepth.summary.txt"
-    File region_bed = "~{sample_id}.~{ref_name}.mosdepth.regions.bed.gz"
-    File region_bed_index = "~{sample_id}.~{ref_name}.mosdepth.regions.bed.gz.csi"
-    File depth_distribution_plot = "~{sample_id}.~{ref_name}.mosdepth.depth_distribution.png"
+    File summary = "~{sample_id}.mosdepth.summary.txt"
+    File region_bed = "~{sample_id}.mosdepth.regions.bed.gz"
+    File region_bed_index = "~{sample_id}.mosdepth.regions.bed.gz.csi"
+    File depth_distribution_plot = "~{sample_id}.mosdepth.depth_distribution.png"
     String stat_depth_mean = read_string("mean_depth.txt")
     String inferred_sex = if (infer_sex) then read_string("inferred_sex.txt") else ""
   }

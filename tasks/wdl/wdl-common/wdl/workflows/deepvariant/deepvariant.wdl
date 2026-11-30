@@ -75,6 +75,9 @@ workflow deepvariant {
     Boolean output_deepvariant_phasing = false
     Boolean gvcf_output = true
     String deepvariant_version = "1.10.0"
+    # Added by GHI: promoted from a private declaration to an input so the whole image
+    # reference (registry/repository:tag) can be overridden. Default is unchanged.
+    String docker_image = "google/deepvariant:~{deepvariant_version}"
     Boolean gpu
     Int max_nproc = 64
     RuntimeAttributes default_runtime_attributes
@@ -83,8 +86,6 @@ workflow deepvariant {
   Int total_deepvariant_tasks = 64
   Int num_shards = 8
   Int tasks_per_shard = total_deepvariant_tasks / num_shards
-
-  String docker_image = "google/deepvariant:~{deepvariant_version}"
 
   scatter (shard_index in range(num_shards)) {
     Int task_start_index = shard_index * tasks_per_shard
@@ -229,7 +230,7 @@ task deepvariant_make_examples {
     Boolean gvcf_output
     String docker_image
     Int threads_per_task = 1
-    Int mem_gb_per_task = 4
+    Float mem_gb_per_task = 1.5  # Changed by GHI from `Int ... = 4` based on observed data
     RuntimeAttributes runtime_attributes
   }
 
@@ -294,7 +295,7 @@ task deepvariant_make_examples {
   runtime {
     docker: docker_image
     cpu: tasks_per_shard * threads_per_task
-    memory: "~{tasks_per_shard * mem_gb_per_task} GiB"
+    memory: "~{ceil(tasks_per_shard * mem_gb_per_task)} GiB"
     disk: "~{disk_size} GB"
     disks: "local-disk ~{disk_size} SSD"
     preemptible: runtime_attributes.preemptible_tries
@@ -371,13 +372,13 @@ task deepvariant_call_variants_cpu {
       --examples "example_tfrecords/make_examples.tfrecord@~{total_deepvariant_tasks}.gz" \
       --checkpoint "/opt/models/pacbio"
 
-    tar --gzip --create --verbose --file "~{sample_id}.~{ref_name}.call_variants_output.tar.gz" call_variants_output*.tfrecord.gz \
+    tar --gzip --create --verbose --file "~{sample_id}.call_variants_output.tar.gz" call_variants_output*.tfrecord.gz \
     && rm --verbose call_variants_output*.tfrecord.gz \
     && rm --recursive --force --verbose example_tfrecords
   >>>
 
   output {
-    File tfrecords_tar = "~{sample_id}.~{ref_name}.call_variants_output.tar.gz"
+    File tfrecords_tar = "~{sample_id}.call_variants_output.tar.gz"
   }
 
   runtime {
@@ -461,13 +462,13 @@ task deepvariant_call_variants_gpu {
       --examples "example_tfrecords/make_examples.tfrecord@~{total_deepvariant_tasks}.gz" \
       --checkpoint "/opt/models/pacbio"
 
-    tar --gzip --create --verbose --file "~{sample_id}.~{ref_name}.call_variants_output.tar.gz" call_variants_output*.tfrecord.gz \
+    tar --gzip --create --verbose --file "~{sample_id}.call_variants_output.tar.gz" call_variants_output*.tfrecord.gz \
     && rm --verbose call_variants_output*.tfrecord.gz \
     && rm --recursive --force --verbose example_tfrecords
   >>>
 
   output {
-    File tfrecords_tar = "~{sample_id}.~{ref_name}.call_variants_output.tar.gz"
+    File tfrecords_tar = "~{sample_id}.call_variants_output.tar.gz"
   }
 
   runtime {
@@ -601,33 +602,33 @@ task deepvariant_postprocess_variants {
       --infile call_variants_output.tfrecord.gz \
       --small_model_cvo_records "example_tfrecords/make_examples_call_variant_outputs.tfrecord@~{total_deepvariant_tasks}.gz" \
       ~{if (length(nonvariant_site_tfrecord_tars) > 0)
-        then "--nonvariant_site_tfrecord_path nonvariant_site_tfrecords/gvcf.tfrecord@~{total_deepvariant_tasks}.gz --gvcf_outfile ~{sample_id}.~{ref_name}.small_variants.g.vcf.gz"
+        then "--nonvariant_site_tfrecord_path nonvariant_site_tfrecords/gvcf.tfrecord@~{total_deepvariant_tasks}.gz --gvcf_outfile ~{sample_id}.small_variants.g.vcf.gz"
         else ""} \
       ~{if (length(read_phasing_tars) > 0) then "--phased_reads_input_path=read_phasing/read_phasing_debug@~{total_deepvariant_tasks}.tsv" else ""} \
-      --outfile "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
+      --outfile "~{sample_id}.small_variants.vcf.gz"
 
     # Filter for only PASS variants
     bcftools view \
       ~{if threads > 1 then "--threads '" + (threads - 1) + "'" else ""} \
       --exclude-uncalled \
       --output-type z \
-      --output-file "~{sample_id}.~{ref_name}.small_variants.passing.vcf.gz" \
-      "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
+      --output-file "~{sample_id}.small_variants.passing.vcf.gz" \
+      "~{sample_id}.small_variants.vcf.gz"
 
-    mv --verbose "~{sample_id}.~{ref_name}.small_variants.passing.vcf.gz" "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
+    mv --verbose "~{sample_id}.small_variants.passing.vcf.gz" "~{sample_id}.small_variants.vcf.gz"
     bcftools index --tbi --force \
       ~{if threads > 1 then "--threads '" + (threads - 1) + "'" else ""} \
-      "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
+      "~{sample_id}.small_variants.vcf.gz"
 
     rm --verbose call_variants_output*.tfrecord.gz \
     && rm --recursive --force --verbose example_tfrecords nonvariant_site_tfrecords read_phasing
   >>>
 
   output {
-    File vcf = "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
-    File vcf_index = "~{sample_id}.~{ref_name}.small_variants.vcf.gz.tbi"
-    File? gvcf = "~{sample_id}.~{ref_name}.small_variants.g.vcf.gz"
-    File? gvcf_index = "~{sample_id}.~{ref_name}.small_variants.g.vcf.gz.tbi"
+    File vcf = "~{sample_id}.small_variants.vcf.gz"
+    File vcf_index = "~{sample_id}.small_variants.vcf.gz.tbi"
+    File? gvcf = "~{sample_id}.small_variants.g.vcf.gz"
+    File? gvcf_index = "~{sample_id}.small_variants.g.vcf.gz.tbi"
   }
 
   runtime {
