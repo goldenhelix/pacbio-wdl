@@ -5,6 +5,20 @@ agent_requirements:
   cpu_cores: 48
   memory_gb: 96
 
+alternative_agent_requirements:
+  Nominal Genomes:
+    cpu_cores: 48
+    memory_gb: 96
+    description: Standard requirements for typical genome analysis
+  High Depth Genomes:
+    cpu_cores: 48
+    memory_gb: 96
+    description: Requirements for high depth genome sequencing
+  32 Cores 64 GB:
+    cpu_cores: 32
+    memory_gb: 64
+    description: Fits a 32-core / 64 GB agent (make_examples runs 4 of its 8 shards at a time)
+
 parameters:
   - name: sample_id
     label: Sample ID
@@ -25,6 +39,13 @@ parameters:
     type: boolean
     value: true
     group: Advanced Options
+
+  - name: deepvariant_image
+    label: DeepVariant Container Image
+    type: string
+    optional: true
+    group: Advanced Options
+    help: "Full container image reference (registry/repository:tag) used for all DeepVariant steps. Leave blank for the upstream default, google/deepvariant:1.10.0. The image must provide make_examples, call_variants and postprocess_variants under /opt/deepvariant/bin, the PacBio model at /opt/models/pacbio, and GNU parallel, tar and bcftools, as the google image does."
 
 steps:
 - name: deepvariant
@@ -57,6 +78,19 @@ steps:
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
         export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
+
+        # DeepVariant container image. An empty deepvariant_image keeps the default of the
+        # vendored WDL ("google/deepvariant:<deepvariant_version>"); the value below is only
+        # used for logging and for the udocker cache key in that case.
+        DEFAULT_DEEPVARIANT_IMAGE="google/deepvariant:1.10.0"
+        DEEPVARIANT_IMAGE="${deepvariant_image:-}"
+        EFFECTIVE_DEEPVARIANT_IMAGE="${DEEPVARIANT_IMAGE:-$DEFAULT_DEEPVARIANT_IMAGE}"
+
+        # Udocker layer cache, keyed by the image so that switching images neither restores the
+        # layers of another image nor leaves the new image uncached (a cache is only ever written
+        # once per key).
+        UDOCKER_CACHE_KEY=$(printf '%s' "$EFFECTIVE_DEEPVARIANT_IMAGE" | tr -c 'A-Za-z0-9._-' '_')
+        UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_${UDOCKER_CACHE_KEY}"
 
         # Set up reference FASTA
         REF_FASTA="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta"
@@ -103,13 +137,14 @@ steps:
         echo "  - aligned_bam: $aligned_bam"
         echo "  - output_folder: $output_folder"
         echo "  - cache_udocker_images: $cache_udocker_images"
+        echo "  - deepvariant_image: ${DEEPVARIANT_IMAGE:-<default>}"
         echo "*************************"
 
         # Pull udocker layers from cache if requested
-        if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+        if [ -d "$UDOCKER_CACHE_DIR" ]; then
           echo "Pulling udocker image from cache..."
           mkdir -p /scratch/.udocker
-          cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
+          cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
             { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
         fi
 
@@ -127,6 +162,8 @@ steps:
         echo "  - Threads: $AGENT_CPU_CORES"
         echo "  - Memory: ${AGENT_MEMORY_GB}G"
         echo "  - GPU: false"
+        echo "  - Container Image: $EFFECTIVE_DEEPVARIANT_IMAGE"
+        echo "  - Udocker Cache: $UDOCKER_CACHE_DIR"
         echo "================================================"
         
         # Record start time
@@ -140,6 +177,8 @@ steps:
           --arg ref_index "$LOCAL_REF_INDEX" \
           --arg ref_name "GRCh38" \
           --argjson gpu false \
+          --argjson max_nproc "$AGENT_CPU_CORES" \
+          --arg docker_image "$DEEPVARIANT_IMAGE" \
           '{
             "deepvariant.sample_id": $sample_id,
             "deepvariant.aligned_bams": $aligned_bams,
@@ -148,6 +187,7 @@ steps:
             "deepvariant.ref_index": $ref_index,
             "deepvariant.ref_name": $ref_name,
             "deepvariant.gpu": $gpu,
+            "deepvariant.max_nproc": $max_nproc,
             "deepvariant.default_runtime_attributes": {
               "backend": "HPC",
               "preemptible_tries": 0,
@@ -157,7 +197,8 @@ steps:
               "gpuType": "",
               "container_registry": "quay.io/pacbio"
             }
-          }' > /scratch/inputs.json
+          }
+          + (if $docker_image != "" then {"deepvariant.docker_image": $docker_image} else {} end)' > /scratch/inputs.json
 
         # Run miniwdl and capture exit code, but don't exit on failure
         echo "Running DeepVariant variant calling..."
@@ -183,12 +224,15 @@ steps:
         echo "⏱️  Execution Time: ${DEEPVARIANT_DURATION_HOUR}h ${DEEPVARIANT_DURATION_MIN}m ${DEEPVARIANT_DURATION_SEC}s"
         echo "💾 Remaining Disk Space: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
         echo "================================================"
+
+        # Per-step timing (make_examples shards, call_variants, postprocess_variants)
+        bash "$TASK_DIR/utils/miniwdl-call-timing.sh" /scratch/_LAST || true
         
         # Copy udocker cache to output folder
-        if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+        if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
           echo "Copying udocker cache to resources folder..."
-          mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
+          mkdir -p "$UDOCKER_CACHE_DIR"
+          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
         fi
 
         # Process all files and values in outputs.json
