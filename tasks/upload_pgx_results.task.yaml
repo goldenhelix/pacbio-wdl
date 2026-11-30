@@ -13,6 +13,7 @@ parameters:
     type: file
     supports_location_mode: 'read_only'
     pattern_match:
+      - "*.pbstarphase.tsv"
       - "*.pharmcat.tsv"
     create: false
     list: true

@@ -89,6 +89,10 @@ steps:
       export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
       export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
       export UDOCKER_DIR=/scratch/.udocker
+
+      # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+      # containers of an older release is not restored (it is only ever written once per key).
+      UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0"
       
       # Set up reference files (hardcoded from ref_map)
       REF_FASTA="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta"
@@ -145,10 +149,10 @@ steps:
       fi
       
       # Pull udocker layers from cache if requested
-      if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+      if [ -d "$UDOCKER_CACHE_DIR" ]; then
         echo "Pulling udocker image from cache..."
         mkdir -p /scratch/.udocker
-        cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
+        cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
           { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
       fi
       
@@ -237,6 +241,8 @@ steps:
       SAWFISH_DISCOVER_START_TIME=$(date +%s)
 
       # Generate Sawfish discover input JSON using jq
+      # Note: since upstream v4.0.0 sawfish_discover no longer takes the small variant VCF
+      # (the minor allele frequency track was removed), so it is not passed to the task.
       jq -n \
         --arg sample_id "$sample_id" \
         --arg sex "$sex" \
@@ -248,8 +254,6 @@ steps:
         --arg exclude_bed_index "$LOCAL_EXCLUDE_BED_INDEX" \
         --arg expected_male_bed "$LOCAL_EXPECTED_MALE_BED" \
         --arg expected_female_bed "$LOCAL_EXPECTED_FEMALE_BED" \
-        --arg small_variant_vcf "$LOCAL_SMALL_VARIANT_VCF" \
-        --arg small_variant_vcf_index "$LOCAL_SMALL_VARIANT_VCF_INDEX" \
         --arg out_prefix "$sample_id" \
         '{
           "sawfish_discover.sample_id": $sample_id,
@@ -262,8 +266,6 @@ steps:
           "sawfish_discover.exclude_bed_index": $exclude_bed_index,
           "sawfish_discover.expected_male_bed": $expected_male_bed,
           "sawfish_discover.expected_female_bed": $expected_female_bed,
-          "sawfish_discover.small_variant_vcf": $small_variant_vcf,
-          "sawfish_discover.small_variant_vcf_index": $small_variant_vcf_index,
           "sawfish_discover.out_prefix": $out_prefix,
           "sawfish_discover.runtime_attributes": {
             "backend": "HPC",
@@ -346,6 +348,10 @@ steps:
         --arg ref_fasta "$LOCAL_REF_FASTA" \
         --arg ref_index "$LOCAL_REF_INDEX" \
         --arg out_prefix "${sample_id}.structural_variants" \
+        --argjson copynum_bedgraph_names "[\"${sample_id}.structural_variants.copynum.bedgraph\"]" \
+        --argjson depth_bw_names "[\"${sample_id}.structural_variants.depth.bw\"]" \
+        --argjson gc_bias_corrected_depth_bw_names "[\"${sample_id}.structural_variants.gc_bias_corrected_depth.bw\"]" \
+        --argjson copynum_summary_names "[\"${sample_id}.structural_variants.copynum.summary.json\"]" \
         '{
           "sawfish_call.sample_ids": $sample_ids,
           "sawfish_call.discover_tars": $discover_tars,
@@ -354,6 +360,10 @@ steps:
           "sawfish_call.ref_fasta": $ref_fasta,
           "sawfish_call.ref_index": $ref_index,
           "sawfish_call.out_prefix": $out_prefix,
+          "sawfish_call.copynum_bedgraph_names": $copynum_bedgraph_names,
+          "sawfish_call.depth_bw_names": $depth_bw_names,
+          "sawfish_call.gc_bias_corrected_depth_bw_names": $gc_bias_corrected_depth_bw_names,
+          "sawfish_call.copynum_summary_names": $copynum_summary_names,
           "sawfish_call.runtime_attributes": {
             "backend": "HPC",
             "preemptible_tries": 0,
@@ -420,10 +430,10 @@ steps:
       fi
       
       # Copy udocker cache to output folder
-      if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+      if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
         echo "Copying udocker cache to resources folder..."
-        mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-        cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
+        mkdir -p "$UDOCKER_CACHE_DIR"
+        cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
       fi
 
       echo "*************************"

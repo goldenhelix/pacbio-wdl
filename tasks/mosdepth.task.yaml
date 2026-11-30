@@ -47,12 +47,16 @@ steps:
       export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
       export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
       export UDOCKER_DIR=/scratch/.udocker
+
+      # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+      # containers of an older release is not restored (it is only ever written once per key).
+      UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0"
       
       # Pull udocker layers from cache if requested
-      if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+      if [ -d "$UDOCKER_CACHE_DIR" ]; then
         echo "Pulling udocker image from cache..."
         mkdir -p /scratch/.udocker
-        cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
+        cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
           { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
       fi
       
@@ -107,10 +111,10 @@ steps:
 
       echo "mosdepth completed successfully"
       
-      if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+      if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
         echo "Copying udocker cache to resources folder..."
-        mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-        cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
+        mkdir -p "$UDOCKER_CACHE_DIR"
+        cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
       fi
 
       # Process all files and values in outputs.json

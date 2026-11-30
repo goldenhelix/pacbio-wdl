@@ -469,7 +469,7 @@ stages:
         type: stage
         stage: PBStarPhase
         parameter: output_folder
-      glob_ex: '**/*.pharmcat.tsv'
+      glob_ex: '**/*.pbstarphase.tsv'
       output_parameters:
         - task_parameter_name: pharmcat_tsv
           expression: '${0}'
