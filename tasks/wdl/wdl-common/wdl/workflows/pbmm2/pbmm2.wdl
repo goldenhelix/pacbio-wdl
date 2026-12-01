@@ -307,6 +307,9 @@ task pbmm2_align_wgs {
     mem_gb: {
       description: "Memory to use in GiB"
     }
+    extra_args: {
+      description: "Added by GHI: extra arguments appended to the pbmm2 align options; empty (default) leaves the upstream command unchanged"
+    }
     chunk_index: {
       description: "Chunk index for parallel alignment"
     }
@@ -331,8 +334,12 @@ task pbmm2_align_wgs {
     Int mem_gb = 64
     Int chunk_index = 0
     Int num_chunks = 1
+    # Added by GHI: defaults to the exact upstream command (see tasks/setup.md)
+    String extra_args = ""
     RuntimeAttributes runtime_attributes
   }
+
+  String extra_args_cmd = if extra_args == "" then "" else " " + extra_args
 
   Int disk_size = ceil(size(bam, "GB") * 2 + size(pbmm2_index, "GB") + 70)
 
@@ -357,7 +364,7 @@ task pbmm2_align_wgs {
       --strip-tags HP,PS,PC \
       ~{true="--strip" false="" strip_kinetics} \
       ~{true="--unmapped" false="" keep_unmapped} \
-      --min-length ~{min_length} \
+      --min-length ~{min_length}~{extra_args_cmd} \
       ~{if (use_chunking) then "--chunk '" + chunk_index + "/" + num_chunks + "' --chunk-mode scatter" else ""} \
       "~{basename(pbmm2_index)}" \
       "~{basename(bam)}" \

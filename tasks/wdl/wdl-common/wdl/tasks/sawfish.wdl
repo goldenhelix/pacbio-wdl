@@ -267,7 +267,7 @@ task sawfish_call {
       ~{if (threads - ceil(threads / 2)) > 1 then "--threads '" + (threads - ceil(threads / 2) - 1) + "'" else ""} \
       --output-type z \
       --write-index=tbi \
-      --output "~{out_prefix}.structural_variants.vcf.gz"
+      --output "~{out_prefix}.vcf.gz"
 
     # rename the output files to be more informative
     # sawfish only writes supporting_reads.json.gz when
@@ -295,8 +295,8 @@ task sawfish_call {
   >>>
 
   output {
-    File vcf = "~{out_prefix}.structural_variants.vcf.gz"
-    File vcf_index = "~{out_prefix}.structural_variants.vcf.gz.tbi"
+    File vcf = "~{out_prefix}.vcf.gz"
+    File vcf_index = "~{out_prefix}.vcf.gz.tbi"
     File? supporting_reads = "~{out_prefix}.supporting_reads.json.gz"
     Array[File] copynum_bedgraph = copynum_bedgraph_names
     Array[File] depth_bw = depth_bw_names

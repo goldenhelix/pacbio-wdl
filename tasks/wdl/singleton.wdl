@@ -660,8 +660,8 @@ workflow humanwgs_singleton {
   # Pinned reference data container images, keyed by ref_name; add an entry
   # here when a new reference is supported.
   Map[String, String] reference_container = {
-    "GRCh38": "workflow-data-container-hifi-human-wgs-wdl-grch38@sha256:5e3f23e44c1c09762838e81677f7d136367be2a4063efc608129841cef745b42",  # v4.0.0
-    "GRCh38_GIABv3": "workflow-data-container-hifi-human-wgs-wdl-grch38_giabv3@sha256:f3799c1eff1b816a95ea06ce567d3324d06e945428567077d96eca07c76ad0aa"  # v4.0.0
+    "GRCh38": "workflow-data-container-hifi-human-wgs-wdl-grch38:4.0.0",  # v4.0.0; GHI: tag instead of digest sha256:5e3f23e44c1c09762838e81677f7d136367be2a4063efc608129841cef745b42
+    "GRCh38_GIABv3": "workflow-data-container-hifi-human-wgs-wdl-grch38_giabv3:4.0.0"  # v4.0.0; GHI: tag instead of digest sha256:f3799c1eff1b816a95ea06ce567d3324d06e945428567077d96eca07c76ad0aa
   }
 
   call UnpackContainerManifest.unpack_container_manifest { input:

@@ -211,6 +211,15 @@ task deepvariant_make_examples {
     mem_gb_per_task: {
       description: "Memory to use in GiB per task"
     }
+    make_examples_bin: {
+      description: "Added by GHI: path of the make_examples executable; the default is the upstream path"
+    }
+    extra_args: {
+      description: "Added by GHI: extra arguments appended to the make_examples command; empty (default) leaves the upstream command unchanged"
+    }
+    dv_mode: {
+      description: "Added by GHI: exported as DV_MODE before the command when not empty (read by the deepvariant-gh dv_* wrappers); empty (default) exports nothing"
+    }
     runtime_attributes: {
       description: "Runtime attribute structure"
     }
@@ -230,16 +239,23 @@ task deepvariant_make_examples {
     Boolean gvcf_output
     String docker_image
     Int threads_per_task = 1
-    Float mem_gb_per_task = 1.5  # Changed by GHI from `Int ... = 4` based on observed data
+    Float mem_gb_per_task = 4.0  # Changed by GHI from `Int` to `Float` so fractional values can be passed; default unchanged
+    # Added by GHI (all three default to the exact upstream command; see tasks/setup.md)
+    String make_examples_bin = "/opt/deepvariant/bin/make_examples"
+    String extra_args = ""
+    String dv_mode = ""
     RuntimeAttributes runtime_attributes
   }
+
+  String extra_args_cmd = if extra_args == "" then "" else " " + extra_args
+  String dv_mode_export = if dv_mode == "" then "" else "\nexport DV_MODE='" + dv_mode + "'"
 
   Int task_end_index = task_start_index + tasks_per_shard - 1
 
   Int disk_size = ceil(size(aligned_bams, "GB") * 2 + size(ref_fasta, "GB") + 20)
 
   command <<<
-    set -euo pipefail
+    set -euo pipefail~{dv_mode_export}
 
     BAMS=()
     for i in ~{sep=" " aligned_bams}; do
@@ -262,7 +278,7 @@ task deepvariant_make_examples {
     | parallel \
       --jobs ~{tasks_per_shard} \
       --halt 2 \
-      /opt/deepvariant/bin/make_examples \
+      ~{make_examples_bin} \
         --mode calling \
         --ref "~{basename(ref_fasta)}" \
         ~{if defined(regions_bed)
@@ -273,7 +289,7 @@ task deepvariant_make_examples {
         ~{if (gvcf_output) then "--gvcf 'nonvariant_site_tfrecords/gvcf.tfrecord@~{total_deepvariant_tasks}.gz'" else ""} \
         ~{if (output_deepvariant_phasing) then "--output_phase_info=true" else ""} \
         ~{if (output_deepvariant_phasing) then "--output_local_read_phasing='read_phasing/read_phasing_debug@~{total_deepvariant_tasks}.tsv'" else ""} \
-        --checkpoint /opt/models/pacbio \
+        --checkpoint /opt/models/pacbio~{extra_args_cmd} \
         --task {}
 
     tar --gzip --create --verbose --file "~{sample_id}.~{task_start_index}.example_tfrecords.tar.gz" example_tfrecords \
@@ -340,6 +356,15 @@ task deepvariant_call_variants_cpu {
     mem_gb: {
       description: "Memory to use in GiB."
     }
+    call_variants_bin: {
+      description: "Added by GHI: path of the call_variants executable; the default is the upstream path"
+    }
+    extra_args: {
+      description: "Added by GHI: extra arguments appended to the call_variants command; empty (default) leaves the upstream command unchanged"
+    }
+    dv_mode: {
+      description: "Added by GHI: exported as DV_MODE before the command when not empty (read by the deepvariant-gh dv_* wrappers); empty (default) exports nothing"
+    }
     runtime_attributes: {
       description: "Runtime attribute structure"
     }
@@ -354,31 +379,38 @@ task deepvariant_call_variants_cpu {
     Int threads = 64
     Int writer_threads = 8
     Int mem_gb = 28
+    # Added by GHI (all three default to the exact upstream command; see tasks/setup.md)
+    String call_variants_bin = "/opt/deepvariant/bin/call_variants"
+    String extra_args = ""
+    String dv_mode = ""
     RuntimeAttributes runtime_attributes
   }
+
+  String extra_args_cmd = if extra_args == "" then "" else " " + extra_args
+  String dv_mode_export = if dv_mode == "" then "" else "\nexport DV_MODE='" + dv_mode + "'"
 
   Int disk_size = ceil(size(example_tfrecord_tars, "GB") * 2 + 100)
 
   command <<<
-    set -euo pipefail
+    set -euo pipefail~{dv_mode_export}
 
     while read -r tfrecord_tar || [[ -n "${tfrecord_tar}" ]]; do
       tar --no-same-owner --gzip --extract --verbose --file "${tfrecord_tar}"
     done < "~{write_lines(example_tfrecord_tars)}"
 
-    /opt/deepvariant/bin/call_variants \
+    ~{call_variants_bin} \
       --writer_threads ~{writer_threads} \
       --outfile call_variants_output.tfrecord.gz \
       --examples "example_tfrecords/make_examples.tfrecord@~{total_deepvariant_tasks}.gz" \
-      --checkpoint "/opt/models/pacbio"
+      --checkpoint "/opt/models/pacbio"~{extra_args_cmd}
 
-    tar --gzip --create --verbose --file "~{sample_id}.call_variants_output.tar.gz" call_variants_output*.tfrecord.gz \
+    tar --gzip --create --verbose --file "~{sample_id}.~{ref_name}.call_variants_output.tar.gz" call_variants_output*.tfrecord.gz \
     && rm --verbose call_variants_output*.tfrecord.gz \
     && rm --recursive --force --verbose example_tfrecords
   >>>
 
   output {
-    File tfrecords_tar = "~{sample_id}.call_variants_output.tar.gz"
+    File tfrecords_tar = "~{sample_id}.~{ref_name}.call_variants_output.tar.gz"
   }
 
   runtime {
@@ -462,13 +494,13 @@ task deepvariant_call_variants_gpu {
       --examples "example_tfrecords/make_examples.tfrecord@~{total_deepvariant_tasks}.gz" \
       --checkpoint "/opt/models/pacbio"
 
-    tar --gzip --create --verbose --file "~{sample_id}.call_variants_output.tar.gz" call_variants_output*.tfrecord.gz \
+    tar --gzip --create --verbose --file "~{sample_id}.~{ref_name}.call_variants_output.tar.gz" call_variants_output*.tfrecord.gz \
     && rm --verbose call_variants_output*.tfrecord.gz \
     && rm --recursive --force --verbose example_tfrecords
   >>>
 
   output {
-    File tfrecords_tar = "~{sample_id}.call_variants_output.tar.gz"
+    File tfrecords_tar = "~{sample_id}.~{ref_name}.call_variants_output.tar.gz"
   }
 
   runtime {
@@ -543,6 +575,15 @@ task deepvariant_postprocess_variants {
     mem_gb: {
       description: "Memory to use in GiB"
     }
+    postprocess_variants_bin: {
+      description: "Added by GHI: path of the postprocess_variants executable; the default is the upstream path"
+    }
+    extra_args: {
+      description: "Added by GHI: extra arguments appended to the postprocess_variants command; empty (default) leaves the upstream command unchanged"
+    }
+    dv_mode: {
+      description: "Added by GHI: exported as DV_MODE before the command when not empty (read by the deepvariant-gh dv_* wrappers); empty (default) exports nothing"
+    }
     runtime_attributes: {
       description: "Runtime attribute structure"
     }
@@ -561,8 +602,15 @@ task deepvariant_postprocess_variants {
     String docker_image
     Int threads = 8
     Int mem_gb = 48
+    # Added by GHI (all three default to the exact upstream command; see tasks/setup.md)
+    String postprocess_variants_bin = "/opt/deepvariant/bin/postprocess_variants"
+    String extra_args = ""
+    String dv_mode = ""
     RuntimeAttributes runtime_attributes
   }
+
+  String extra_args_cmd = if extra_args == "" then "" else " " + extra_args
+  String dv_mode_export = if dv_mode == "" then "" else "\nexport DV_MODE='" + dv_mode + "'"
 
   Int disk_size = ceil((size(ref_fasta, "GB") + size(tfrecords_tar, "GB") + size(example_tfrecord_tars, "GB") + (if length(nonvariant_site_tfrecord_tars) > 0
     then size(select_all(nonvariant_site_tfrecord_tars), "GB")
@@ -571,7 +619,7 @@ task deepvariant_postprocess_variants {
     else 0)) * 2 + 20)
 
   command <<<
-    set -euo pipefail
+    set -euo pipefail~{dv_mode_export}
 
     tar --no-same-owner --gzip --extract --verbose --file "~{tfrecords_tar}"
 
@@ -595,40 +643,40 @@ task deepvariant_postprocess_variants {
     ln --symbolic --verbose "~{ref_index}" .
 
     # shellcheck disable=SC2086
-    /opt/deepvariant/bin/postprocess_variants \
+    ~{postprocess_variants_bin} \
       --cpus ~{threads} \
       --vcf_stats_report=false \
       --ref "~{basename(ref_fasta)}" \
       --infile call_variants_output.tfrecord.gz \
       --small_model_cvo_records "example_tfrecords/make_examples_call_variant_outputs.tfrecord@~{total_deepvariant_tasks}.gz" \
       ~{if (length(nonvariant_site_tfrecord_tars) > 0)
-        then "--nonvariant_site_tfrecord_path nonvariant_site_tfrecords/gvcf.tfrecord@~{total_deepvariant_tasks}.gz --gvcf_outfile ~{sample_id}.small_variants.g.vcf.gz"
+        then "--nonvariant_site_tfrecord_path nonvariant_site_tfrecords/gvcf.tfrecord@~{total_deepvariant_tasks}.gz --gvcf_outfile ~{sample_id}.~{ref_name}.small_variants.g.vcf.gz"
         else ""} \
-      ~{if (length(read_phasing_tars) > 0) then "--phased_reads_input_path=read_phasing/read_phasing_debug@~{total_deepvariant_tasks}.tsv" else ""} \
-      --outfile "~{sample_id}.small_variants.vcf.gz"
+      ~{if (length(read_phasing_tars) > 0) then "--phased_reads_input_path=read_phasing/read_phasing_debug@~{total_deepvariant_tasks}.tsv" else ""}~{extra_args_cmd} \
+      --outfile "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
 
     # Filter for only PASS variants
     bcftools view \
       ~{if threads > 1 then "--threads '" + (threads - 1) + "'" else ""} \
       --exclude-uncalled \
       --output-type z \
-      --output-file "~{sample_id}.small_variants.passing.vcf.gz" \
-      "~{sample_id}.small_variants.vcf.gz"
+      --output-file "~{sample_id}.~{ref_name}.small_variants.passing.vcf.gz" \
+      "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
 
-    mv --verbose "~{sample_id}.small_variants.passing.vcf.gz" "~{sample_id}.small_variants.vcf.gz"
+    mv --verbose "~{sample_id}.~{ref_name}.small_variants.passing.vcf.gz" "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
     bcftools index --tbi --force \
       ~{if threads > 1 then "--threads '" + (threads - 1) + "'" else ""} \
-      "~{sample_id}.small_variants.vcf.gz"
+      "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
 
     rm --verbose call_variants_output*.tfrecord.gz \
     && rm --recursive --force --verbose example_tfrecords nonvariant_site_tfrecords read_phasing
   >>>
 
   output {
-    File vcf = "~{sample_id}.small_variants.vcf.gz"
-    File vcf_index = "~{sample_id}.small_variants.vcf.gz.tbi"
-    File? gvcf = "~{sample_id}.small_variants.g.vcf.gz"
-    File? gvcf_index = "~{sample_id}.small_variants.g.vcf.gz.tbi"
+    File vcf = "~{sample_id}.~{ref_name}.small_variants.vcf.gz"
+    File vcf_index = "~{sample_id}.~{ref_name}.small_variants.vcf.gz.tbi"
+    File? gvcf = "~{sample_id}.~{ref_name}.small_variants.g.vcf.gz"
+    File? gvcf_index = "~{sample_id}.~{ref_name}.small_variants.g.vcf.gz.tbi"
   }
 
   runtime {
