@@ -186,3 +186,29 @@ copy_with_progress() {
     fi
     echo "================================================"
 }
+
+# Resolve the sex of a sample as MALE or FEMALE (the values the upstream WDL tasks expect).
+# Usage: sex=$(resolve_sample_sex <sample_id> <folder_with_mosdepth_outputs>)
+# Order: the Sex field of the Sample Catalog (compared case-insensitively, so both "Male" and the
+# "MALE" written by the mosdepth task match), then the sex inferred by the mosdepth task
+# (<sample_id>.mosdepth.inferred_sex in the output folder), then FEMALE, which is what the
+# upstream tasks assume when no sex is given. Diagnostics go to stderr; never fails.
+resolve_sample_sex() {
+    local sample="$1"
+    local folder="${2:-}"
+    local value=""
+    value=$(gautil client catalog-export SampleCatalog Sample:eq:"$sample" --fields="Sex" 2>/dev/null | tail -n 1 | tr -d '\r\n\t ' || true)
+    case "${value,,}" in
+        male)   echo "Sex of $sample from the Sample Catalog: MALE" >&2; echo "MALE"; return 0 ;;
+        female) echo "Sex of $sample from the Sample Catalog: FEMALE" >&2; echo "FEMALE"; return 0 ;;
+    esac
+    if [ -n "$folder" ] && [ -f "$folder/${sample}.mosdepth.inferred_sex" ]; then
+        value=$(tr -d '\r\n\t ' < "$folder/${sample}.mosdepth.inferred_sex" || true)
+        case "${value,,}" in
+            male)   echo "Sex of $sample inferred by mosdepth: MALE" >&2; echo "MALE"; return 0 ;;
+            female) echo "Sex of $sample inferred by mosdepth: FEMALE" >&2; echo "FEMALE"; return 0 ;;
+        esac
+    fi
+    echo "Warning: could not determine the sex of $sample from the Sample Catalog or mosdepth; defaulting to FEMALE" >&2
+    echo "FEMALE"
+}
