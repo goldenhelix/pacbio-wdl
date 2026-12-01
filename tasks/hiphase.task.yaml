@@ -2,27 +2,42 @@ name: HiPhase
 description: "Phase VCFs and haplotag BAMs with HiPhase"
 auto_generate_session_for_account: "{workspaceBot}"
 
+# Upstream v4 order: HiPhase jointly phases the small variant VCF (DeepVariant) and the structural
+# variant VCF (Sawfish) and haplotags the aligned BAM; TRGT runs afterwards on the haplotagged BAM.
+# Runs the upstream hiphase task (quay.io/pacbio/hiphase:1.7.0_build2), which requests 16 threads
+# and 96 GiB; the request is capped to the memory of the agent.
+# Outputs in the output folder:
+#   <sample>.small_variants.phased.vcf.gz (+ .tbi), <sample>.structural_variants.phased.vcf.gz (+ .tbi)
+#   <sample>.haplotagged.bam (+ .bai)
+#   <sample>.GRCh38.hiphase.stats.tsv, .blocks.tsv, .haplotags.tsv.gz
+# The unphased VCFs and the aligned BAM are removed from the output folder (replaced by the above).
+
 agent_requirements:
   cpu_cores: 16
-  memory_gb: 32
+  memory_gb: 64
 
 parameters:
   - name: sample_id
     label: Sample ID
     type: string
     help: "Sample ID"
-    
+
   - name: aligned_bam
     label: Aligned BAM
     type: file
     pattern_match:
       - "*.bam"
-    help: "Aligned BAM file"
-    
+    help: "Aligned BAM file. <sample>.small_variants.vcf.gz and <sample>.structural_variants.vcf.gz are expected in the same folder."
+
   - name: output_folder
     label: Output Folder
     type: directory
     supports_location_mode: 'no_append'
+
+  - name: cache_udocker_images
+    label: Cache Udocker Image
+    type: boolean
+    value: true
 
 steps:
   - name: hiphase
@@ -33,9 +48,34 @@ steps:
         set -eu pipefail
 
         # Set up resource path
-        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
+        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
 
-        # Set up reference files (hardcoded from ref_map)
+        # Ensure TASK_NAME is set for debug capture
+        if [ -z "${TASK_NAME:-}" ]; then
+          TASK_NAME="hiphase"
+          echo "Warning: TASK_NAME not set, using default: $TASK_NAME"
+        fi
+
+        # Function to handle miniwdl failure
+        handle_miniwdl_failure() {
+          local exit_code=$1
+          echo "MiniWDL run failed with exit code $exit_code"
+          echo "Capturing debug information..."
+          bash "$TASK_DIR/utils/miniwdl-debug-capture.sh" /scratch/_LAST "$output_folder" "$TASK_NAME"
+          exit $exit_code
+        }
+
+        # Set environment variables for miniwdl
+        export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
+        export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
+        export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
+        export UDOCKER_DIR=/scratch/.udocker
+
+        # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+        # containers of an older release is not restored (it is only ever written once per key).
+        UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0"
+
+        # Set up reference files
         REF_FASTA="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta"
         REF_INDEX="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta.fai"
         REF_NAME="GRCh38"
@@ -43,18 +83,14 @@ steps:
         # Find index files
         aligned_bam_index="${aligned_bam}.bai"
 
-        # Infer VCF files from upstream tasks
+        # VCF files from the upstream tasks, next to the aligned BAM
+        input_folder="$(dirname "$aligned_bam")"
         # Small variant VCF from DeepVariant
-        small_variant_vcf=$(echo "${aligned_bam}" | cut -d '.' -f 1).small_variants.vcf.gz
+        small_variant_vcf="${input_folder}/${sample_id}.small_variants.vcf.gz"
         small_variant_vcf_index="${small_variant_vcf}.tbi"
-        
         # SV VCF from Sawfish
-        sv_vcf=$(echo "${aligned_bam}" | cut -d '.' -f 1).structural_variants.vcf.gz
+        sv_vcf="${input_folder}/${sample_id}.structural_variants.vcf.gz"
         sv_vcf_index="${sv_vcf}.tbi"
-        
-        # TRGT VCF from TRGT
-        trgt_vcf=$(echo "${aligned_bam}" | cut -d '.' -f 1).trgt.sorted.vcf.gz
-        trgt_vcf_index="${trgt_vcf}.tbi"
 
         # Verify reference files exist
         if [ ! -f "$REF_FASTA" ]; then
@@ -68,13 +104,13 @@ steps:
           echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
           exit 1
         fi
-        
+
         # Check for required input files
         if [ ! -f "$aligned_bam" ]; then
           echo "Error: Aligned BAM file not found at $aligned_bam"
           exit 1
         fi
-        
+
         if [ ! -f "$aligned_bam_index" ]; then
           echo "Error: BAM index file not found at $aligned_bam_index"
           exit 1
@@ -86,61 +122,55 @@ steps:
           echo "Please ensure DeepVariant has been run on this sample"
           exit 1
         fi
-        
+
         if [ ! -f "$small_variant_vcf_index" ]; then
           echo "Error: Small variant VCF index file not found at $small_variant_vcf_index"
           exit 1
         fi
-        
+
         if [ ! -f "$sv_vcf" ]; then
           echo "Error: Structural variant VCF file not found at $sv_vcf"
           echo "Please ensure Sawfish has been run on this sample"
           exit 1
         fi
-        
+
         if [ ! -f "$sv_vcf_index" ]; then
           echo "Error: Structural variant VCF index file not found at $sv_vcf_index"
           exit 1
         fi
-        
-        if [ ! -f "$trgt_vcf" ]; then
-          echo "Error: TRGT VCF file not found at $trgt_vcf"
-          echo "Please ensure TRGT has been run on this sample"
-          exit 1
-        fi
-        
-        if [ ! -f "$trgt_vcf_index" ]; then
-          echo "Error: TRGT VCF index file not found at $trgt_vcf_index"
-          exit 1
+
+        # Pull udocker layers from cache if requested
+        if [ -d "$UDOCKER_CACHE_DIR" ]; then
+          echo "Pulling udocker image from cache..."
+          mkdir -p /scratch/.udocker
+          cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
+            { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
         fi
 
         # Copy input files to /scratch
         echo "Copying input files to /scratch..."
-        cp "${aligned_bam}" /scratch/
-        cp "$aligned_bam_index" /scratch/
-        cp "$small_variant_vcf" /scratch/
-        cp "$small_variant_vcf_index" /scratch/
-        cp "$sv_vcf" /scratch/
-        cp "$sv_vcf_index" /scratch/
-        cp "$trgt_vcf" /scratch/
-        cp "$trgt_vcf_index" /scratch/
-        
+        mkdir -p /scratch/inputs
+        cp "${aligned_bam}" /scratch/inputs/
+        cp "$aligned_bam_index" /scratch/inputs/
+        cp "$small_variant_vcf" /scratch/inputs/
+        cp "$small_variant_vcf_index" /scratch/inputs/
+        cp "$sv_vcf" /scratch/inputs/
+        cp "$sv_vcf_index" /scratch/inputs/
+
         # Copy reference files to /scratch
         echo "Copying reference files to /scratch..."
-        cp "$REF_FASTA" /scratch/
-        cp "$REF_INDEX" /scratch/
-        
+        cp "$REF_FASTA" /scratch/inputs/
+        cp "$REF_INDEX" /scratch/inputs/
+
         # Set local file paths
-        LOCAL_BAM="/scratch/$(basename "${aligned_bam}")"
-        LOCAL_BAM_INDEX="/scratch/$(basename "${aligned_bam_index}")"
-        LOCAL_REF_FASTA="/scratch/$(basename "$REF_FASTA")"
-        LOCAL_REF_INDEX="/scratch/$(basename "$REF_INDEX")"
-        LOCAL_SMALL_VARIANT_VCF="/scratch/$(basename "${small_variant_vcf}")"
-        LOCAL_SMALL_VARIANT_VCF_INDEX="/scratch/$(basename "${small_variant_vcf_index}")"
-        LOCAL_SV_VCF="/scratch/$(basename "${sv_vcf}")"
-        LOCAL_SV_VCF_INDEX="/scratch/$(basename "${sv_vcf_index}")"
-        LOCAL_TRGT_VCF="/scratch/$(basename "${trgt_vcf}")"
-        LOCAL_TRGT_VCF_INDEX="/scratch/$(basename "${trgt_vcf_index}")"
+        LOCAL_BAM="/scratch/inputs/$(basename "${aligned_bam}")"
+        LOCAL_BAM_INDEX="/scratch/inputs/$(basename "${aligned_bam_index}")"
+        LOCAL_REF_FASTA="/scratch/inputs/$(basename "$REF_FASTA")"
+        LOCAL_REF_INDEX="/scratch/inputs/$(basename "$REF_INDEX")"
+        LOCAL_SMALL_VARIANT_VCF="/scratch/inputs/$(basename "${small_variant_vcf}")"
+        LOCAL_SMALL_VARIANT_VCF_INDEX="/scratch/inputs/$(basename "${small_variant_vcf_index}")"
+        LOCAL_SV_VCF="/scratch/inputs/$(basename "${sv_vcf}")"
+        LOCAL_SV_VCF_INDEX="/scratch/inputs/$(basename "${sv_vcf_index}")"
 
         echo "*************************"
         echo "Starting HiPhase VCF phasing and BAM haplotagging for $sample_id"
@@ -149,19 +179,14 @@ steps:
         echo "  - sample_id: $sample_id"
         echo "  - aligned_bam: $aligned_bam"
         echo "  - output_folder: $output_folder"
+        echo "  - cache_udocker_images: $cache_udocker_images"
         echo "*************************"
 
-        # Generate phased VCF names (matching downstream.wdl line 83)
+        # Output names (as downstream.wdl derives them, without the reference name in the BAM name)
         PHASED_SMALL_VARIANT_VCF_NAME="$(basename "${small_variant_vcf}" .vcf.gz).phased.vcf.gz"
         PHASED_SV_VCF_NAME="$(basename "${sv_vcf}" .vcf.gz).phased.vcf.gz"
-        PHASED_TRGT_VCF_NAME="$(basename "${trgt_vcf}" .vcf.gz).phased.vcf.gz"
-        
-        # Generate phased VCF index names
-        PHASED_SMALL_VARIANT_VCF_INDEX_NAME="$(basename "${small_variant_vcf_index}" .vcf.gz.tbi).phased.vcf.gz.tbi"
-        PHASED_SV_VCF_INDEX_NAME="$(basename "${sv_vcf_index}" .vcf.gz.tbi).phased.vcf.gz.tbi"
-        PHASED_TRGT_VCF_INDEX_NAME="$(basename "${trgt_vcf_index}" .vcf.gz.tbi).phased.vcf.gz.tbi"
+        HAPLOTAGGED_BAM_NAME="${sample_id}.haplotagged.bam"
 
-        # Download and set up hiphase binary
         echo "================================================"
         echo "🚀 STARTING HIPHASE ANALYSIS"
         echo "================================================"
@@ -170,54 +195,69 @@ steps:
         echo "  - Aligned BAM: $(basename "$LOCAL_BAM")"
         echo "  - Small Variant VCF: $(basename "$LOCAL_SMALL_VARIANT_VCF")"
         echo "  - Structural Variant VCF: $(basename "$LOCAL_SV_VCF")"
-        echo "  - TRGT VCF: $(basename "$LOCAL_TRGT_VCF")"
         echo "  - Reference FASTA: $(basename "$LOCAL_REF_FASTA")"
         echo "⚙️  Configuration:"
         echo "  - Threads: $AGENT_CPU_CORES"
         echo "  - Memory: ${AGENT_MEMORY_GB}G"
         echo "================================================"
-        
+
         # Record start time
         HIPHASE_START_TIME=$(date +%s)
 
-        echo "Downloading hiphase binary..."
-        cd /scratch
-        curl -L -O https://github.com/PacificBiosciences/HiPhase/releases/download/v1.5.0/hiphase-v1.5.0-x86_64-unknown-linux-gnu.tar.gz
-        tar -xzf hiphase-v1.5.0-x86_64-unknown-linux-gnu.tar.gz
-        HIPHASE_BIN="/scratch/hiphase-v1.5.0-x86_64-unknown-linux-gnu/hiphase"
-        chmod +x "$HIPHASE_BIN"
-        
-        # Verify hiphase binary
-        echo "Verifying hiphase binary..."
-        "$HIPHASE_BIN" --version
-        
-        # Run hiphase directly
+        jq -n \
+          --arg sample_id "$sample_id" \
+          --arg small_variant_vcf "$LOCAL_SMALL_VARIANT_VCF" \
+          --arg small_variant_vcf_index "$LOCAL_SMALL_VARIANT_VCF_INDEX" \
+          --arg sv_vcf "$LOCAL_SV_VCF" \
+          --arg sv_vcf_index "$LOCAL_SV_VCF_INDEX" \
+          --arg phased_small_variant_vcf_name "$PHASED_SMALL_VARIANT_VCF_NAME" \
+          --arg phased_sv_vcf_name "$PHASED_SV_VCF_NAME" \
+          --arg aligned_bam "$LOCAL_BAM" \
+          --arg aligned_bam_index "$LOCAL_BAM_INDEX" \
+          --arg haplotagged_bam_name "$HAPLOTAGGED_BAM_NAME" \
+          --arg ref_name "$REF_NAME" \
+          --arg ref_fasta "$LOCAL_REF_FASTA" \
+          --arg ref_index "$LOCAL_REF_INDEX" \
+          '{
+            "sample_id": $sample_id,
+            "vcfs": [$small_variant_vcf, $sv_vcf],
+            "vcf_indices": [$small_variant_vcf_index, $sv_vcf_index],
+            "phased_vcf_names": [$phased_small_variant_vcf_name, $phased_sv_vcf_name],
+            "phased_vcf_index_names": [$phased_small_variant_vcf_name + ".tbi", $phased_sv_vcf_name + ".tbi"],
+            "aligned_bams": [$aligned_bam],
+            "aligned_bam_indices": [$aligned_bam_index],
+            "haplotagged_bam_names": [$haplotagged_bam_name],
+            "haplotagged_bam_index_names": [$haplotagged_bam_name + ".bai"],
+            "ref_name": $ref_name,
+            "ref_fasta": $ref_fasta,
+            "ref_index": $ref_index,
+            "runtime_attributes": {
+              "backend": "HPC",
+              "preemptible_tries": 0,
+              "max_retries": 1,
+              "zones": "",
+              "cpuPlatform": "",
+              "gpuType": "",
+              "container_registry": "quay.io/pacbio"
+            }
+          }' > /scratch/hiphase_inputs.json
+        cat /scratch/hiphase_inputs.json
+
         echo "Running HiPhase..."
         set +e
-        
-        # Call hiphase with multiple VCF inputs and outputs
-        "$HIPHASE_BIN" \
-          --threads $AGENT_CPU_CORES \
-          --sample-name "$sample_id" \
-          --vcf "$LOCAL_SMALL_VARIANT_VCF" \
-          --vcf "$LOCAL_SV_VCF" \
-          --vcf "$LOCAL_TRGT_VCF" \
-          --output-vcf "$PHASED_SMALL_VARIANT_VCF_NAME" \
-          --output-vcf "$PHASED_SV_VCF_NAME" \
-          --output-vcf "$PHASED_TRGT_VCF_NAME" \
-          --bam "$LOCAL_BAM" \
-          --output-bam "$sample_id.haplotagged.bam" \
-          --reference "$LOCAL_REF_FASTA" \
-          --summary-file "$sample_id.$REF_NAME.hiphase.stats.tsv" \
-          --blocks-file "$sample_id.$REF_NAME.hiphase.blocks.tsv" \
-          --haplotag-file "$sample_id.$REF_NAME.hiphase.haplotags.tsv"
-        
+        miniwdl run \
+          "${TASK_DIR}/wdl/wdl-common/wdl/tasks/hiphase.wdl" \
+          --task hiphase \
+          --dir /scratch \
+          --runtime-cpu-max=$AGENT_CPU_CORES \
+          --runtime-memory-max=${AGENT_MEMORY_GB}G \
+          -i /scratch/hiphase_inputs.json
         HIPHASE_EXIT_CODE=$?
         set -e
 
         if [ $HIPHASE_EXIT_CODE -ne 0 ]; then
           echo "HiPhase failed with exit code $HIPHASE_EXIT_CODE"
-          exit $HIPHASE_EXIT_CODE
+          handle_miniwdl_failure $HIPHASE_EXIT_CODE
         fi
 
         # Post-execution logging for HiPhase
@@ -226,7 +266,7 @@ steps:
         HIPHASE_DURATION_HOUR=$((HIPHASE_DURATION / 3600))
         HIPHASE_DURATION_MIN=$(((HIPHASE_DURATION % 3600) / 60))
         HIPHASE_DURATION_SEC=$((HIPHASE_DURATION % 60))
-        
+
         echo "================================================"
         echo "✅ HIPHASE ANALYSIS COMPLETED SUCCESSFULLY"
         echo "================================================"
@@ -234,39 +274,28 @@ steps:
         echo "💾 Remaining Disk Space: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
         echo "================================================"
 
-        # Copy all outputs to output folder
+        # Copy all outputs (phased VCFs, haplotagged BAM, phasing statistics) to the output folder
         echo "Copying output files to $output_folder..."
-        
-        # Copy phased VCFs
-        cp "$PHASED_SMALL_VARIANT_VCF_NAME" "$output_folder/"
-        cp "$PHASED_SV_VCF_NAME" "$output_folder/"
-        cp "$PHASED_TRGT_VCF_NAME" "$output_folder/"
-        
-        # Copy phased VCF indices
-        cp "$PHASED_SMALL_VARIANT_VCF_INDEX_NAME" "$output_folder/"
-        cp "$PHASED_SV_VCF_INDEX_NAME" "$output_folder/"
-        cp "$PHASED_TRGT_VCF_INDEX_NAME" "$output_folder/"
-        
-        # Copy haplotagged BAM and index
-        cp "$sample_id.haplotagged.bam" "$output_folder/"
-        cp "$sample_id.haplotagged.bam.bai" "$output_folder/"
-        
-        # Copy phase statistics files
-        cp "$sample_id.$REF_NAME.hiphase.stats.tsv" "$output_folder/"
-        cp "$sample_id.$REF_NAME.hiphase.blocks.tsv" "$output_folder/"
-        gzip "$sample_id.$REF_NAME.hiphase.haplotags.tsv"
-        cp "$sample_id.$REF_NAME.hiphase.haplotags.tsv.gz" "$output_folder/"
-        
+        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}"
+
+        for expected_output in \
+          "$PHASED_SMALL_VARIANT_VCF_NAME" "$PHASED_SMALL_VARIANT_VCF_NAME.tbi" \
+          "$PHASED_SV_VCF_NAME" "$PHASED_SV_VCF_NAME.tbi" \
+          "$HAPLOTAGGED_BAM_NAME" "$HAPLOTAGGED_BAM_NAME.bai"; do
+          if [ ! -f "$output_folder/$expected_output" ]; then
+            echo "Error: expected HiPhase output not found in the output folder: $expected_output"
+            exit 1
+          fi
+        done
+
         # Remove original input files from output folder (replaced by phased versions)
         echo "Removing original input files from output folder..."
         rm -f "$output_folder/$(basename "$small_variant_vcf")"
         rm -f "$output_folder/$(basename "$small_variant_vcf_index")"
         rm -f "$output_folder/$(basename "$sv_vcf")"
         rm -f "$output_folder/$(basename "$sv_vcf_index")"
-        rm -f "$output_folder/$(basename "$trgt_vcf")"
-        rm -f "$output_folder/$(basename "$trgt_vcf_index")"
         rm -f "$output_folder/$(basename "$aligned_bam")"
-        rm -f "$output_folder/$(basename "$aligned_bam_index")"        
+        rm -f "$output_folder/$(basename "$aligned_bam_index")"
 
         # Update vspipeline_inputs.json with phased VCF files
         echo "Updating vspipeline_inputs.json..."
@@ -286,7 +315,7 @@ steps:
               --scratch_dir /scratch || \
               { echo "Warning: Failed to update vspipeline_inputs.json for small variants, continuing..."; }
           fi
-          
+
           # Add structural variants phased VCF to bnd
           SV_PHASED_VCF="${output_folder}/${sample_id}.structural_variants.phased.vcf.gz"
           if [ -f "$SV_PHASED_VCF" ]; then
@@ -300,28 +329,21 @@ steps:
               --scratch_dir /scratch || \
               { echo "Warning: Failed to update vspipeline_inputs.json for structural variants, continuing..."; }
           fi
-          
-          # Add TRGT phased VCF to multiverse
-          TRGT_PHASED_VCF="${output_folder}/${sample_id}.trgt.sorted.phased.vcf.gz"
-          if [ -f "$TRGT_PHASED_VCF" ]; then
-            RELATIVE_PATH="${TRGT_PHASED_VCF#${WORKSPACE_DIR}/}"
-            python3 "${TASK_DIR}/utils/vspipeline_utilities.py" update-vspipeline-json \
-              --input_dir "$output_folder" \
-              --sample "$sample_id" \
-              --file "$RELATIVE_PATH" \
-              --file_type multiverse \
-              --task_name hiphase \
-              --scratch_dir /scratch || \
-              { echo "Warning: Failed to update vspipeline_inputs.json for TRGT, continuing..."; }
-          fi
         fi
-        
+
+        # Copy udocker cache to output folder
+        if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
+          echo "Copying udocker cache to resources folder..."
+          mkdir -p "$UDOCKER_CACHE_DIR"
+          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
+        fi
+
         echo "*************************"
         echo "HiPhase VCF phasing and BAM haplotagging completed successfully"
         echo "Space on agent: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
         echo "Output files copied to: $output_folder"
-        echo "*************************" 
-        
+        echo "*************************"
+
   - name: update_sample_catalog
     description: Add HiPhase Output to Sample Catalog
     type: cmd

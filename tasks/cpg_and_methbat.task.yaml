@@ -1,5 +1,9 @@
 name: CpG Pileup and MethBat Analysis
-description: Generate CpG methylation scores and perform methylation analysis
+description: Generate CpG methylation pileups and methylation profiles with MethBat
+
+# Since upstream v4 both steps are MethBat: "methbat pileup" (replaces pb-CpG-tools) writes
+# <sample>.GRCh38.5mC.bed.gz and <sample>.GRCh38.5hmC.bed.gz (+ .tbi) from the haplotagged BAM,
+# and "methbat profile" writes <sample>.GRCh38.methbat.profile.tsv from the 5mC pileup.
 
 agent_requirements:
   cpu_cores: 8
@@ -35,7 +39,7 @@ steps:
         set -eu pipefail
 
         # Set up resource path
-        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
+        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
 
         # Function to handle miniwdl failure
         handle_miniwdl_failure() {
@@ -51,29 +55,19 @@ steps:
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
         export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
+
+        # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+        # containers of an older release is not restored (it is only ever written once per key).
+        UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0"
         
         # Common variables
         REF_NAME="GRCh38"
-        REF_FASTA="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta"
-        REF_INDEX="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta.fai"
         METHBAT_REGION_TSV="${PB_RESOURCES_DIR}/GRCh38/methbat/cpgIslandExt.sorted.hg38.tsv"
 
         # Find index files
         haplotagged_bam_index="${haplotagged_bam}.bai"
 
         # Verify reference files exist
-        if [ ! -f "$REF_FASTA" ]; then
-          echo "Error: Reference FASTA file not found at $REF_FASTA"
-          echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
-          exit 1
-        fi
-
-        if [ ! -f "$REF_INDEX" ]; then
-          echo "Error: Reference FASTA index file not found at $REF_INDEX"
-          echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
-          exit 1
-        fi
-
         if [ ! -f "$METHBAT_REGION_TSV" ]; then
           echo "Error: MethBat region TSV file not found at $METHBAT_REGION_TSV"
           echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
@@ -81,10 +75,10 @@ steps:
         fi
         
         # Pull udocker layers from cache if requested
-        if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+        if [ -d "$UDOCKER_CACHE_DIR" ]; then
           echo "Pulling udocker image from cache..."
           mkdir -p /scratch/.udocker
-          cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
+          cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
             { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
         fi
         
@@ -106,15 +100,11 @@ steps:
         
         # Copy reference files to /scratch
         echo "Copying reference files to /scratch..."
-        cp "$REF_FASTA" /scratch/
-        cp "$REF_INDEX" /scratch/
         cp "$METHBAT_REGION_TSV" /scratch/
         
         # Set local file paths
         LOCAL_BAM="/scratch/$(basename "${haplotagged_bam}")"
         LOCAL_BAM_INDEX="/scratch/$(basename "${haplotagged_bam_index}")"
-        LOCAL_REF_FASTA="/scratch/$(basename "$REF_FASTA")"
-        LOCAL_REF_INDEX="/scratch/$(basename "$REF_INDEX")"
         LOCAL_METHBAT_REGION_TSV="/scratch/$(basename "$METHBAT_REGION_TSV")"
 
         echo "*************************"
@@ -127,16 +117,14 @@ steps:
         echo "  - cache_udocker_images: $cache_udocker_images"
         echo "*************************"
 
-        # Step 1: Run CpG pileup
+        # Step 1: Run MethBat pileup
         echo "================================================"
-        echo "🚀 STARTING CPG PILEUP ANALYSIS"
+        echo "🚀 STARTING METHBAT PILEUP"
         echo "================================================"
         echo "📅 Server Time: $(date)"
         echo "📁 Input Files:"
         echo "  - Haplotagged BAM: $(basename "$LOCAL_BAM")"
         echo "  - Haplotagged BAM Index: $(basename "$LOCAL_BAM_INDEX")"
-        echo "  - Reference FASTA: $(basename "$LOCAL_REF_FASTA")"
-        echo "  - Reference FASTA Index: $(basename "$LOCAL_REF_INDEX")"
         echo "⚙️  Configuration:"
         echo "  - Threads: $AGENT_CPU_CORES"
         echo "  - Memory: ${AGENT_MEMORY_GB}G"
@@ -145,21 +133,16 @@ steps:
         # Record start time
         CPG_PILEUP_START_TIME=$(date +%s)
         
-        # Generate CpG pileup input JSON using jq
+        # Generate MethBat pileup input JSON using jq
         jq -n \
           --arg haplotagged_bam "$LOCAL_BAM" \
           --arg haplotagged_bam_index "$LOCAL_BAM_INDEX" \
           --arg out_prefix "${sample_id}.${REF_NAME}" \
-          --arg ref_fasta "$LOCAL_REF_FASTA" \
-          --arg ref_index "$LOCAL_REF_INDEX" \
-          --argjson threads "$AGENT_CPU_CORES" \
           '{
-            "cpg_pileup.haplotagged_bam": $haplotagged_bam,
-            "cpg_pileup.haplotagged_bam_index": $haplotagged_bam_index,
-            "cpg_pileup.out_prefix": $out_prefix,
-            "cpg_pileup.ref_fasta": $ref_fasta,
-            "cpg_pileup.ref_index": $ref_index,
-            "cpg_pileup.runtime_attributes": {
+            "haplotagged_bam": $haplotagged_bam,
+            "haplotagged_bam_index": $haplotagged_bam_index,
+            "out_prefix": $out_prefix,
+            "runtime_attributes": {
               "backend": "HPC",
               "preemptible_tries": 0,
               "max_retries": 1,
@@ -170,12 +153,12 @@ steps:
             }
           }' > /scratch/cpg_pileup_inputs.json
 
-        # Run cpg_pileup with miniwdl and capture output
-        echo "Running CpG pileup..."
+        # Run methbat_pileup with miniwdl and capture output
+        echo "Running MethBat pileup..."
         set +e
         CPG_PILEUP_OUTPUT=$(miniwdl run \
-          --task cpg_pileup \
-          "${TASK_DIR}/wdl/wdl-common/wdl/tasks/cpg_pileup.wdl" \
+          "${TASK_DIR}/wdl/wdl-common/wdl/tasks/methbat.wdl" \
+          --task methbat_pileup \
           --dir /scratch \
           --runtime-cpu-max=$AGENT_CPU_CORES \
           --runtime-memory-max=${AGENT_MEMORY_GB}G \
@@ -184,7 +167,7 @@ steps:
         set -e
 
         if [ $CPG_PILEUP_EXIT_CODE -ne 0 ]; then
-          echo "CpG pileup failed with exit code $CPG_PILEUP_EXIT_CODE"
+          echo "MethBat pileup failed with exit code $CPG_PILEUP_EXIT_CODE"
           handle_miniwdl_failure $CPG_PILEUP_EXIT_CODE
         fi
 
@@ -196,18 +179,18 @@ steps:
         CPG_PILEUP_DURATION_SEC=$((CPG_PILEUP_DURATION % 60))
         
         echo "================================================"
-        echo "✅ CPG PILEUP ANALYSIS COMPLETED SUCCESSFULLY"
+        echo "✅ METHBAT PILEUP COMPLETED SUCCESSFULLY"
         echo "================================================"
         echo "⏱️  Execution Time: ${CPG_PILEUP_DURATION_HOUR}h ${CPG_PILEUP_DURATION_MIN}m ${CPG_PILEUP_DURATION_SEC}s"
-        echo "📁 CpG Pileup Output: $CPG_PILEUP_OUTPUT"
+        echo "📁 MethBat Pileup Output: $CPG_PILEUP_OUTPUT"
         echo "================================================"
         
         # Copy output of cpg_pileup to output folder
         bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}" 
 
-        # Step 2: Run MethBat (if CpG pileup succeeded)
+        # Step 2: Run MethBat profile (if a 5mC pileup was produced)
         echo "================================================"
-        echo "🚀 STARTING METHBAT ANALYSIS"
+        echo "🚀 STARTING METHBAT PROFILE"
         echo "================================================"
         echo "📅 Server Time: $(date)"
         echo "📁 Input Files:"
@@ -217,57 +200,32 @@ steps:
         echo "  - Memory: ${AGENT_MEMORY_GB}G"
         echo "================================================"
         
-        # Extract CpG pileup output files from captured output
-        echo "Extracting CpG pileup output files..."
-        CPG_COMBINED_BED=$(echo "$CPG_PILEUP_OUTPUT" | jq -r '.outputs."cpg_pileup.combined_bed"')
-        CPG_HAP1_BED=$(echo "$CPG_PILEUP_OUTPUT" | jq -r '.outputs."cpg_pileup.hap1_bed"')
-        CPG_HAP2_BED=$(echo "$CPG_PILEUP_OUTPUT" | jq -r '.outputs."cpg_pileup.hap2_bed"')
-        
-        echo "Extracted CpG pileup outputs:"
-        echo "  - Combined BED: $CPG_COMBINED_BED"
-        echo "  - Hap1 BED: $CPG_HAP1_BED"
-        echo "  - Hap2 BED: $CPG_HAP2_BED"
-        
-        # Validate that we got valid output from CpG pileup
+        # Extract the 5mC pileup from the captured output. methbat_pileup has no 5mC output when
+        # the reads carry no 5mC base modification tags; MethBat profile is skipped in that case.
         if [ -z "$CPG_PILEUP_OUTPUT" ] || [ "$CPG_PILEUP_OUTPUT" = "null" ]; then
-          echo "Error: CpG pileup output not found or invalid"
-          echo "DEBUG: Full CPG_PILEUP_OUTPUT content:"
-          echo "$CPG_PILEUP_OUTPUT"
+          echo "Error: MethBat pileup output not found or invalid"
           exit 1
         fi
+        CPG_PILEUP_BED=$(echo "$CPG_PILEUP_OUTPUT" | jq -r '.outputs."methbat_pileup.cpg_pileup_bed" // empty')
+        echo "5mC pileup BED: ${CPG_PILEUP_BED:-<none>}"
+        echo "MethBat pileup messages:"
+        echo "$CPG_PILEUP_OUTPUT" | jq -r '.outputs."methbat_pileup.msg"[]?'
         
-        # Check if we have any CpG pileup BED files
-        METHBAT_INPUT_BEDS="[]"
-        if [ -n "$CPG_COMBINED_BED" ] && [ "$CPG_COMBINED_BED" != "null" ] && [ -f "$CPG_COMBINED_BED" ]; then
-          METHBAT_INPUT_BEDS="[\"$CPG_COMBINED_BED\""
-          if [ -n "$CPG_HAP1_BED" ] && [ "$CPG_HAP1_BED" != "null" ] && [ -f "$CPG_HAP1_BED" ]; then
-            METHBAT_INPUT_BEDS="${METHBAT_INPUT_BEDS}, \"$CPG_HAP1_BED\""
-          fi
-          if [ -n "$CPG_HAP2_BED" ] && [ "$CPG_HAP2_BED" != "null" ] && [ -f "$CPG_HAP2_BED" ]; then
-            METHBAT_INPUT_BEDS="${METHBAT_INPUT_BEDS}, \"$CPG_HAP2_BED\""
-          fi
-          METHBAT_INPUT_BEDS="${METHBAT_INPUT_BEDS}]"
-        fi
-        
-        echo "MethBat input BEDs: $METHBAT_INPUT_BEDS"
-        
-        # Only run MethBat if we have input BED files
-        if [ "$METHBAT_INPUT_BEDS" != "[]" ]; then
+        # Only run MethBat profile if we have a 5mC pileup
+        if [ -n "$CPG_PILEUP_BED" ] && [ -f "$CPG_PILEUP_BED" ]; then
           # Record start time
           METHBAT_START_TIME=$(date +%s)
           
-          # Generate MethBat input JSON using jq
+          # Generate MethBat profile input JSON using jq
           jq -n \
-            --arg sample_prefix "${sample_id}.${REF_NAME}.cpg_pileup" \
-            --argjson methylation_pileup_beds "$METHBAT_INPUT_BEDS" \
+            --arg cpg_pileup_bed "$CPG_PILEUP_BED" \
             --arg region_tsv "$LOCAL_METHBAT_REGION_TSV" \
             --arg out_prefix "${sample_id}.${REF_NAME}" \
             '{
-              "methbat.sample_prefix": $sample_prefix,
-              "methbat.methylation_pileup_beds": $methylation_pileup_beds,
-              "methbat.region_tsv": $region_tsv,
-              "methbat.out_prefix": $out_prefix,
-              "methbat.runtime_attributes": {
+              "cpg_pileup_bed": $cpg_pileup_bed,
+              "region_tsv": $region_tsv,
+              "out_prefix": $out_prefix,
+              "runtime_attributes": {
                 "backend": "HPC",
                 "preemptible_tries": 0,
                 "max_retries": 1,
@@ -278,12 +236,12 @@ steps:
               }
             }' > /scratch/methbat_inputs.json
 
-          # Run methbat with miniwdl and capture output
-          echo "Running MethBat..."
+          # Run methbat_profile with miniwdl and capture output
+          echo "Running MethBat profile..."
           set +e
           METHBAT_OUTPUT=$(miniwdl run \
-            --task methbat \
             "${TASK_DIR}/wdl/wdl-common/wdl/tasks/methbat.wdl" \
+            --task methbat_profile \
             --dir /scratch \
             --runtime-cpu-max=$AGENT_CPU_CORES \
             --runtime-memory-max=${AGENT_MEMORY_GB}G \
@@ -292,7 +250,7 @@ steps:
           set -e
 
           if [ $METHBAT_EXIT_CODE -ne 0 ]; then
-            echo "MethBat analysis failed with exit code $METHBAT_EXIT_CODE"
+            echo "MethBat profile failed with exit code $METHBAT_EXIT_CODE"
             handle_miniwdl_failure $METHBAT_EXIT_CODE
           fi
 
@@ -304,7 +262,7 @@ steps:
           METHBAT_DURATION_SEC=$((METHBAT_DURATION % 60))
           
           echo "================================================"
-          echo "✅ METHBAT ANALYSIS COMPLETED SUCCESSFULLY"
+          echo "✅ METHBAT PROFILE COMPLETED SUCCESSFULLY"
           echo "================================================"
           echo "⏱️  Execution Time: ${METHBAT_DURATION_HOUR}h ${METHBAT_DURATION_MIN}m ${METHBAT_DURATION_SEC}s"
           echo "📁 MethBat Output: $METHBAT_OUTPUT"
@@ -334,14 +292,14 @@ steps:
             fi
           fi
         else
-          echo "No CpG pileup BED files found, skipping MethBat analysis"
+          echo "No 5mC pileup BED found, skipping MethBat profile"
         fi
         
         # Copy udocker cache to output folder
-        if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+        if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
           echo "Copying udocker cache to resources folder..."
-          mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
+          mkdir -p "$UDOCKER_CACHE_DIR"
+          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
         fi
 
         echo "*************************"

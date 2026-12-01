@@ -1,0 +1,172 @@
+name: Kivvi
+description: "Genotype the LPA KIV-2 and the D4Z4 repeats from aligned reads using Kivvi."
+
+# New in upstream v4.1.0: the kivvi_kiv2 and kivvi_d4z4 tasks of the upstream workflow, run one
+# after the other on the aligned BAM. Both tolerate a failed genotyping (typically low coverage):
+# they then only report a message and write no files.
+# Outputs in the output folder (when genotyping succeeds):
+#   <sample>.GRCh38.kivvi.kiv2.vcf.gz (+ .tbi), .json, .bam (+ .bai), .svg
+#   <sample>.GRCh38.kivvi.d4z4.vcf.gz (+ .tbi), .json, .bam (+ .bai), .svg
+
+agent_requirements:
+  cpu_cores: 4
+  memory_gb: 16
+
+parameters:
+  - name: sample_id
+    label: Sample ID
+    type: string
+    help: "Sample ID"
+
+  - name: aligned_bam
+    label: Aligned BAM
+    type: file
+    pattern_match:
+      - "*.bam"
+    help: "Aligned BAM file"
+
+  - name: output_folder
+    label: Output Folder
+    type: directory
+    supports_location_mode: 'no_append'
+
+  - name: cache_udocker_images
+    label: Cache Udocker Image
+    type: boolean
+    value: true
+
+steps:
+  - name: kivvi
+    type: cmd
+    description: "Genotype the LPA KIV-2 and the D4Z4 repeats using Kivvi."
+    args:
+      - |- # shell
+        set -eu pipefail
+
+        # Ensure TASK_NAME is set for debug capture
+        if [ -z "${TASK_NAME:-}" ]; then
+          TASK_NAME="kivvi"
+          echo "Warning: TASK_NAME not set, using default: $TASK_NAME"
+        fi
+
+        # Function to handle miniwdl failure
+        handle_miniwdl_failure() {
+          local exit_code=$1
+          echo "MiniWDL run failed with exit code $exit_code"
+          echo "Capturing debug information..."
+          bash "$TASK_DIR/utils/miniwdl-debug-capture.sh" /scratch/_LAST "$output_folder" "$TASK_NAME"
+          exit $exit_code
+        }
+
+        # Set environment variables for miniwdl
+        export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
+        export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
+        export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
+        export UDOCKER_DIR=/scratch/.udocker
+
+        # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+        # containers of an older release is not restored (it is only ever written once per key).
+        UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0"
+
+        REF_NAME="GRCh38"
+
+        # Find index files
+        aligned_bam_index="${aligned_bam}.bai"
+
+        # Pull udocker layers from cache if requested
+        if [ -d "$UDOCKER_CACHE_DIR" ]; then
+          echo "Pulling udocker image from cache..."
+          mkdir -p /scratch/.udocker
+          cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
+            { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
+        fi
+
+        # Check for required input files
+        if [ ! -f "$aligned_bam" ]; then
+          echo "Error: Aligned BAM file not found at $aligned_bam"
+          exit 1
+        fi
+
+        if [ ! -f "$aligned_bam_index" ]; then
+          echo "Error: BAM index file not found at $aligned_bam_index"
+          exit 1
+        fi
+
+        # Copy input files to /scratch
+        echo "Copying input files to /scratch..."
+        cp "${aligned_bam}" /scratch/
+        cp "$aligned_bam_index" /scratch/
+
+        # Set local file paths
+        LOCAL_BAM="/scratch/$(basename "${aligned_bam}")"
+        LOCAL_BAM_INDEX="/scratch/$(basename "${aligned_bam_index}")"
+
+        echo "*************************"
+        echo "Starting Kivvi repeat genotyping for $sample_id"
+        echo "Space on agent: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
+        echo "Input Parameters:"
+        echo "  - sample_id: $sample_id"
+        echo "  - aligned_bam: $aligned_bam"
+        echo "  - output_folder: $output_folder"
+        echo "  - cache_udocker_images: $cache_udocker_images"
+        echo "*************************"
+
+        # Create JSON structure for the kivvi inputs (the two tasks take the same inputs)
+        jq -n \
+          --arg aligned_bam "$LOCAL_BAM" \
+          --arg aligned_bam_index "$LOCAL_BAM_INDEX" \
+          --arg out_prefix "${sample_id}.${REF_NAME}" \
+          '{
+            "aligned_bam": $aligned_bam,
+            "aligned_bam_index": $aligned_bam_index,
+            "out_prefix": $out_prefix,
+            "runtime_attributes": {
+              "backend": "HPC",
+              "preemptible_tries": 0,
+              "max_retries": 1,
+              "zones": "",
+              "cpuPlatform": "",
+              "gpuType": "",
+              "container_registry": "quay.io/pacbio"
+            }
+          }' > /scratch/kivvi_inputs.json
+        cat /scratch/kivvi_inputs.json
+
+        for kivvi_task in kivvi_kiv2 kivvi_d4z4; do
+          echo "================================================"
+          echo "🚀 STARTING ${kivvi_task}"
+          echo "================================================"
+          echo "📅 Server Time: $(date)"
+
+          set +e
+          miniwdl run \
+            --task "$kivvi_task" \
+            "${TASK_DIR}/wdl/wdl-common/wdl/tasks/kivvi.wdl" \
+            --dir /scratch \
+            --runtime-cpu-max=$AGENT_CPU_CORES \
+            --runtime-memory-max=${AGENT_MEMORY_GB}G \
+            -i /scratch/kivvi_inputs.json
+          KIVVI_EXIT_CODE=$?
+          set -e
+
+          if [ $KIVVI_EXIT_CODE -ne 0 ]; then
+            echo "${kivvi_task} failed with exit code $KIVVI_EXIT_CODE"
+            handle_miniwdl_failure $KIVVI_EXIT_CODE
+          fi
+
+          echo "${kivvi_task} completed"
+          bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}"
+        done
+
+        # Copy udocker cache to output folder
+        if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
+          echo "Copying udocker cache to resources folder..."
+          mkdir -p "$UDOCKER_CACHE_DIR"
+          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
+        fi
+
+        echo "*************************"
+        echo "Kivvi repeat genotyping completed successfully"
+        echo "Space on agent: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
+        echo "Output files copied to: $output_folder"
+        echo "*************************"

@@ -1,5 +1,8 @@
 name: Secondary Analysis Stats
-description: "Generate BAM statistics, TRGT coverage dropouts, small variant statistics, and structural variant statistics"
+description: "Generate BAM statistics, small variant statistics, and structural variant statistics"
+
+# Upstream v4: BAM statistics come from pbjam (pbjam_bam_stats). TRGT coverage dropouts are no
+# longer computed here; they are an output of the TRGT task (<sample>.trgt.dropouts.txt).
 
 agent_requirements:
   cpu_cores: 8
@@ -35,7 +38,7 @@ steps:
         set -eu pipefail
 
         # Set up resource path
-        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
+        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
         # TASK_NAME=$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$PWD")")")")")
 
         # Function to handle miniwdl failure
@@ -52,30 +55,33 @@ steps:
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
         export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
+
+        # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+        # containers of an older release is not restored (it is only ever written once per key).
+        UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0"
         
         # Common variables
         REF_NAME="GRCh38"
         REF_FASTA="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta"
         REF_INDEX="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta.fai"
-        TRGT_BED="${PB_RESOURCES_DIR}/GRCh38/trgt/adotto_strchive_20250827.hg38.bed.gz"
 
         # Find index files
         haplotagged_bam_index="${haplotagged_bam}.bai"
 
-        # Infer VCF files from upstream tasks
+        # Phased VCF files from the HiPhase task, next to the haplotagged BAM
         # Small variant VCF from DeepVariant
-        small_variant_vcf=$(echo "${haplotagged_bam}" | cut -d '.' -f 1).small_variants.phased.vcf.gz
+        small_variant_vcf="$(dirname "$haplotagged_bam")/${sample_id}.small_variants.phased.vcf.gz"
         small_variant_vcf_index="${small_variant_vcf}.tbi"
         
         # SV VCF from Sawfish
-        sv_vcf=$(echo "${haplotagged_bam}" | cut -d '.' -f 1).structural_variants.phased.vcf.gz
+        sv_vcf="$(dirname "$haplotagged_bam")/${sample_id}.structural_variants.phased.vcf.gz"
         sv_vcf_index="${sv_vcf}.tbi"
         
         # Pull udocker layers from cache if requested
-        if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+        if [ -d "$UDOCKER_CACHE_DIR" ]; then
           echo "Pulling udocker image from cache..."
           mkdir -p /scratch/.udocker
-          cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
+          cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
             { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
         fi
         
@@ -93,7 +99,7 @@ steps:
         # Check for VCF files
         if [ ! -f "$small_variant_vcf" ]; then
           echo "Error: Small variant VCF file not found at $small_variant_vcf"
-          echo "Please ensure DeepVariant has been run on this sample"
+          echo "Please ensure DeepVariant and HiPhase have been run on this sample"
           exit 1
         fi
         
@@ -104,7 +110,7 @@ steps:
         
         if [ ! -f "$sv_vcf" ]; then
           echo "Error: Structural variant VCF file not found at $sv_vcf"
-          echo "Please ensure Sawfish has been run on this sample"
+          echo "Please ensure Sawfish and HiPhase have been run on this sample"
           exit 1
         fi
         
@@ -126,13 +132,6 @@ steps:
           exit 1
         fi
 
-        # Verify TRGT BED file exists
-        if [ ! -f "$TRGT_BED" ]; then
-          echo "Error: TRGT BED file not found at $TRGT_BED"
-          echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
-          exit 1
-        fi
-
         # Copy input files to /scratch
         echo "Copying input files to /scratch..."
         cp "${haplotagged_bam}" /scratch/
@@ -147,10 +146,6 @@ steps:
         cp "$REF_FASTA" /scratch/
         cp "$REF_INDEX" /scratch/
         
-        # Copy TRGT BED file to /scratch
-        echo "Copying TRGT BED file to /scratch..."
-        cp "$TRGT_BED" /scratch/
-        
         # Set local file paths
         LOCAL_BAM="/scratch/$(basename "${haplotagged_bam}")"
         LOCAL_BAM_INDEX="/scratch/$(basename "${haplotagged_bam_index}")"
@@ -158,7 +153,6 @@ steps:
         LOCAL_SV_VCF="/scratch/$(basename "${sv_vcf}")"
         LOCAL_REF_FASTA="/scratch/$(basename "$REF_FASTA")"
         LOCAL_REF_INDEX="/scratch/$(basename "$REF_INDEX")"
-        LOCAL_TRGT_BED="/scratch/$(basename "$TRGT_BED")"
 
         echo "*************************"
         echo "Starting secondary analysis statistics for $sample_id"
@@ -193,11 +187,11 @@ steps:
           --arg bam "$LOCAL_BAM" \
           --arg bam_index "$LOCAL_BAM_INDEX" \
           '{
-            "bam_stats.sample_id": $sample_id,
-            "bam_stats.ref_name": $ref_name,
-            "bam_stats.bam": $bam,
-            "bam_stats.bam_index": $bam_index,
-            "bam_stats.runtime_attributes": {
+            "sample_id": $sample_id,
+            "ref_name": $ref_name,
+            "bam": $bam,
+            "bam_index": $bam_index,
+            "runtime_attributes": {
               "backend": "HPC",
               "preemptible_tries": 0,
               "max_retries": 1,
@@ -208,12 +202,12 @@ steps:
             }
           }' > /scratch/bam_stats_inputs.json
 
-        # Run bam_stats with miniwdl
-        echo "Running BAM statistics..."
+        # Run pbjam_bam_stats with miniwdl
+        echo "Running BAM statistics (pbjam)..."
         set +e
         miniwdl run \
-          --task bam_stats \
-          "${TASK_DIR}/wdl/wdl-common/wdl/tasks/bam_stats.wdl" \
+          --task pbjam_bam_stats \
+          "${TASK_DIR}/wdl/wdl-common/wdl/tasks/pbjam.wdl" \
           --dir /scratch \
           --runtime-cpu-max=$AGENT_CPU_CORES \
           --runtime-memory-max=${AGENT_MEMORY_GB}G \
@@ -240,84 +234,10 @@ steps:
         echo "💾 Remaining Disk Space: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
         echo "================================================"
 
-        # Copy output of bam_stats to output folder
+        # Copy output of pbjam_bam_stats to output folder
         bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}" 
 
-        # Step 2: Run TRGT coverage dropouts
-        echo "================================================"
-        echo "🚀 STARTING TRGT COVERAGE DROPOUTS"
-        echo "================================================"
-        echo "📅 Server Time: $(date)"
-        echo "📁 Input Files:"
-        echo "  - Haplotagged BAM: $(basename "$LOCAL_BAM")"
-        echo "  - Haplotagged BAM Index: $(basename "$LOCAL_BAM_INDEX")"
-        echo "  - TRGT BED: $(basename "$LOCAL_TRGT_BED")"
-        echo "⚙️  Configuration:"
-        echo "  - Threads: $AGENT_CPU_CORES"
-        echo "  - Memory: ${AGENT_MEMORY_GB}G"
-        echo "================================================"
-        
-        # Record start time
-        COVERAGE_DROPOUTS_START_TIME=$(date +%s)
-        
-        # Generate TRGT coverage dropouts input JSON using jq
-        jq -n \
-          --arg aligned_bam "$LOCAL_BAM" \
-          --arg aligned_bam_index "$LOCAL_BAM_INDEX" \
-          --arg trgt_bed "$LOCAL_TRGT_BED" \
-          --arg out_prefix "$sample_id" \
-          '{
-            "coverage_dropouts.aligned_bam": $aligned_bam,
-            "coverage_dropouts.aligned_bam_index": $aligned_bam_index,
-            "coverage_dropouts.trgt_bed": $trgt_bed,
-            "coverage_dropouts.out_prefix": $out_prefix,
-            "coverage_dropouts.runtime_attributes": {
-              "backend": "HPC",
-              "preemptible_tries": 0,
-              "max_retries": 1,
-              "zones": "",
-              "cpuPlatform": "",
-              "gpuType": "",
-              "container_registry": "quay.io/pacbio"
-            }
-          }' > /scratch/coverage_dropouts_inputs.json
-
-        # Run coverage_dropouts with miniwdl
-        echo "Running TRGT coverage dropouts..."
-        set +e
-        miniwdl run \
-          --task coverage_dropouts \
-          "${TASK_DIR}/wdl/wdl-common/wdl/tasks/trgt.wdl" \
-          --dir /scratch \
-          --runtime-cpu-max=$AGENT_CPU_CORES \
-          --runtime-memory-max=${AGENT_MEMORY_GB}G \
-          -i /scratch/coverage_dropouts_inputs.json
-        COVERAGE_DROPOUTS_EXIT_CODE=$?
-        set -e
-
-        if [ $COVERAGE_DROPOUTS_EXIT_CODE -ne 0 ]; then
-          echo "TRGT coverage dropouts failed with exit code $COVERAGE_DROPOUTS_EXIT_CODE"
-          handle_miniwdl_failure $COVERAGE_DROPOUTS_EXIT_CODE
-        fi
-
-        # Post-execution logging for TRGT coverage dropouts
-        COVERAGE_DROPOUTS_END_TIME=$(date +%s)
-        COVERAGE_DROPOUTS_DURATION=$((COVERAGE_DROPOUTS_END_TIME - COVERAGE_DROPOUTS_START_TIME))
-        COVERAGE_DROPOUTS_DURATION_HOUR=$((COVERAGE_DROPOUTS_DURATION / 3600))
-        COVERAGE_DROPOUTS_DURATION_MIN=$(((COVERAGE_DROPOUTS_DURATION % 3600) / 60))
-        COVERAGE_DROPOUTS_DURATION_SEC=$((COVERAGE_DROPOUTS_DURATION % 60))
-        
-        echo "================================================"
-        echo "✅ TRGT COVERAGE DROPOUTS COMPLETED SUCCESSFULLY"
-        echo "================================================"
-        echo "⏱️  Execution Time: ${COVERAGE_DROPOUTS_DURATION_HOUR}h ${COVERAGE_DROPOUTS_DURATION_MIN}m ${COVERAGE_DROPOUTS_DURATION_SEC}s"
-        echo "💾 Remaining Disk Space: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
-        echo "================================================"
-
-        # Copy output of coverage_dropouts to output folder
-        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}" 
-
-        # Step 3: Run bcftools stats and ROH on small variants
+        # Step 2: Run bcftools stats and ROH on small variants
         echo "================================================"
         echo "🚀 STARTING BCFTOOLS STATS AND ROH"
         echo "================================================"
@@ -340,11 +260,11 @@ steps:
           --arg ref_fasta "$LOCAL_REF_FASTA" \
           --arg ref_name "$REF_NAME" \
           '{
-            "bcftools_stats_roh_small_variants.sample_id": $sample_id,
-            "bcftools_stats_roh_small_variants.vcf": $vcf,
-            "bcftools_stats_roh_small_variants.ref_fasta": $ref_fasta,
-            "bcftools_stats_roh_small_variants.ref_name": $ref_name,
-            "bcftools_stats_roh_small_variants.runtime_attributes": {
+            "sample_id": $sample_id,
+            "vcf": $vcf,
+            "ref_fasta": $ref_fasta,
+            "ref_name": $ref_name,
+            "runtime_attributes": {
               "backend": "HPC",
               "preemptible_tries": 0,
               "max_retries": 1,
@@ -390,7 +310,7 @@ steps:
         # Copy output of bcftools_stats_roh_small_variants to output folder
         bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}" 
 
-        # Step 4: Run structural variant statistics
+        # Step 3: Run structural variant statistics
         echo "================================================"
         echo "🚀 STARTING STRUCTURAL VARIANT STATISTICS"
         echo "================================================"
@@ -407,10 +327,14 @@ steps:
         
         # Generate SV stats input JSON using jq
         jq -n \
+          --arg sample_id "$sample_id" \
+          --arg ref_name "$REF_NAME" \
           --arg vcf "$LOCAL_SV_VCF" \
           '{
-            "sv_stats.vcf": $vcf,
-            "sv_stats.runtime_attributes": {
+            "sample_id": $sample_id,
+            "ref_name": $ref_name,
+            "vcf": $vcf,
+            "runtime_attributes": {
               "backend": "HPC",
               "preemptible_tries": 0,
               "max_retries": 1,
@@ -457,10 +381,10 @@ steps:
         bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}"
         
         # Copy udocker cache to output folder
-        if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+        if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
           echo "Copying udocker cache to resources folder..."
-          mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
+          mkdir -p "$UDOCKER_CACHE_DIR"
+          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
         fi
 
         echo "*************************"

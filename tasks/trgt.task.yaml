@@ -1,29 +1,37 @@
 name: TRGT
-description: "Genotype tandem repeats from aligned reads using TRGT."
+description: "Genotype tandem repeats from haplotagged reads using TRGT."
 auto_generate_session_for_account: "{workspaceBot}"
 
+# Upstream v4 order: TRGT runs after HiPhase, on the haplotagged BAM, and reads the baited fail
+# reads (if any) as a separate input instead of from a merged BAM. Coverage dropouts are part of
+# this task since v4 (they used to be a separate step of the statistics task).
+# Outputs in the output folder:
+#   <sample>.trgt.sorted.vcf.gz (+ .tbi)          genotypes, phased with the haplotags of the BAM
+#   <sample>.trgt.spanning.sorted.bam (+ .bai)    spanning reads
+#   <sample>.trgt.dropouts.txt                    regions with coverage dropouts
+
 agent_requirements:
-  cpu_cores: 32
-  memory_gb: 64
+  cpu_cores: 16
+  memory_gb: 32
 
 parameters:
   - name: sample_id
     label: Sample ID
     type: string
     help: "Sample ID"
-    
+
   - name: aligned_bam
-    label: Aligned BAM
+    label: Haplotagged BAM
     type: file
     pattern_match:
       - "*.bam"
-    help: "Aligned BAM file"
-    
+    help: "Haplotagged BAM file from the HiPhase task (an aligned BAM without haplotags also works; the genotypes are then unphased). If <sample>.GRCh38.baited_fail_reads.bam exists in the same folder it is passed to TRGT as fail reads."
+
   - name: output_folder
     label: Output Folder
     type: directory
     supports_location_mode: 'no_append'
-    
+
   - name: cache_udocker_images
     label: Cache Udocker Image
     type: boolean
@@ -32,96 +40,88 @@ parameters:
 steps:
   - name: trgt
     type: cmd
-    description: "Genotype tandem repeats from aligned reads using TRGT."
+    description: "Genotype tandem repeats from haplotagged reads using TRGT."
     args:
       - |- # shell
         set -eu pipefail
 
+        # Source utility functions
+        source "$TASK_DIR/utils/utils.sh"
+
         # Set up resource path
-        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
-        # TASK_NAME=$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$PWD")")")")")
-        
+        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
+
         # Ensure TASK_NAME is set for debug capture
         if [ -z "${TASK_NAME:-}" ]; then
           TASK_NAME="trgt"
           echo "Warning: TASK_NAME not set, using default: $TASK_NAME"
         fi
 
-        # Get sample sex from catalog
-        echo "Looking up sample sex for: $sample_id"
-        set +e
-        sex=$(gautil client catalog-export SampleCatalog Sample:eq:"$sample_id" --fields="Sex" | tail -n 1 | tr -d '\r\n\t ')
-        sex_lookup_exit_code=$?
-        set -e
-        
-        if [ $sex_lookup_exit_code -ne 0 ] || [ -z "$sex" ] || [ "$sex" != "Male" ] && [ "$sex" != "Female" ]; then
-          echo "Warning: Could not determine sex for sample $sample_id (exit code: $sex_lookup_exit_code, value: '$sex'), defaulting to Female"
-          sex="Female"
-        fi
-        
-        # Convert to uppercase for consistency with existing logic
-        if [ "$sex" = "Male" ]; then
-          sex="MALE"
-        elif [ "$sex" = "Female" ]; then
-          sex="FEMALE"
-        fi
-
         # Function to handle miniwdl failure
         handle_miniwdl_failure() {
           local exit_code=$1
+          local run_dir="${2:-/scratch/_LAST}"
           echo "MiniWDL run failed with exit code $exit_code"
           echo "Capturing debug information..."
-          bash "$TASK_DIR/utils/miniwdl-debug-capture.sh" /scratch/_LAST "$output_folder" "$TASK_NAME"
+          bash "$TASK_DIR/utils/miniwdl-debug-capture.sh" "$run_dir" "$output_folder" "$TASK_NAME"
           exit $exit_code
         }
+
+        # Sample sex (MALE/FEMALE): Sample Catalog, then the sex inferred by the mosdepth task
+        # in the folder of the BAM, then FEMALE (the upstream default)
+        sex=$(resolve_sample_sex "$sample_id" "$(dirname "$aligned_bam")")
 
         # Set environment variables for miniwdl
         export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
         export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
-        
-        # Set up reference files (hardcoded from ref_map)
+
+        # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+        # containers of an older release is not restored (it is only ever written once per key).
+        UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0"
+
+        # Set up reference files
         REF_FASTA="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta"
         REF_INDEX="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta.fai"
         TRGT_BED="${PB_RESOURCES_DIR}/GRCh38/trgt/adotto_strchive_20250827.hg38.bed.gz"
+        EXPECTED_MALE_BED="${PB_RESOURCES_DIR}/GRCh38/sawfish/expected_cn.hg38.XY.bed"
+        EXPECTED_FEMALE_BED="${PB_RESOURCES_DIR}/GRCh38/sawfish/expected_cn.hg38.XX.bed"
 
         # Find index files
         aligned_bam_index="${aligned_bam}.bai"
 
+        # Baited fail reads of this sample, written by the pbmm2 task for failed_target rows (optional)
+        fail_reads_bam="$(dirname "$aligned_bam")/${sample_id}.GRCh38.baited_fail_reads.bam"
+        fail_reads_bam_index="${fail_reads_bam}.bai"
+        if [ ! -f "$fail_reads_bam" ] || [ ! -f "$fail_reads_bam_index" ]; then
+          fail_reads_bam=""
+          fail_reads_bam_index=""
+        fi
+
         # Verify reference files exist
-        if [ ! -f "$REF_FASTA" ]; then
-          echo "Error: Reference FASTA file not found at $REF_FASTA"
-          echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
-          exit 1
-        fi
+        for resource_file in "$REF_FASTA" "$REF_INDEX" "$TRGT_BED" "$EXPECTED_MALE_BED" "$EXPECTED_FEMALE_BED"; do
+          if [ ! -f "$resource_file" ]; then
+            echo "Error: Reference data file not found at $resource_file"
+            echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
+            exit 1
+          fi
+        done
 
-        if [ ! -f "$REF_INDEX" ]; then
-          echo "Error: Reference FASTA index file not found at $REF_INDEX"
-          echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
-          exit 1
-        fi
-
-        if [ ! -f "$TRGT_BED" ]; then
-          echo "Error: TRGT BED file not found at $TRGT_BED"
-          echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
-          exit 1
-        fi
-        
         # Pull udocker layers from cache if requested
-        if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+        if [ -d "$UDOCKER_CACHE_DIR" ]; then
           echo "Pulling udocker image from cache..."
           mkdir -p /scratch/.udocker
-          cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
+          cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
             { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
         fi
-        
+
         # Check for required input files
         if [ ! -f "$aligned_bam" ]; then
-          echo "Error: Aligned BAM file not found at $aligned_bam"
+          echo "Error: BAM file not found at $aligned_bam"
           exit 1
         fi
-        
+
         if [ ! -f "$aligned_bam_index" ]; then
           echo "Error: BAM index file not found at $aligned_bam_index"
           exit 1
@@ -131,50 +131,156 @@ steps:
         echo "Copying input files to /scratch..."
         cp "${aligned_bam}" /scratch/
         cp "$aligned_bam_index" /scratch/
-        
+        LOCAL_FAIL_READS_BAM=""
+        LOCAL_FAIL_READS_BAM_INDEX=""
+        if [ -n "$fail_reads_bam" ]; then
+          cp "$fail_reads_bam" /scratch/
+          cp "$fail_reads_bam_index" /scratch/
+          LOCAL_FAIL_READS_BAM="/scratch/$(basename "$fail_reads_bam")"
+          LOCAL_FAIL_READS_BAM_INDEX="/scratch/$(basename "$fail_reads_bam_index")"
+        fi
+
         # Copy reference files to /scratch
         echo "Copying reference files to /scratch..."
         cp "$REF_FASTA" /scratch/
         cp "$REF_INDEX" /scratch/
         cp "$TRGT_BED" /scratch/
-        
+        cp "$EXPECTED_MALE_BED" /scratch/
+        cp "$EXPECTED_FEMALE_BED" /scratch/
+
         # Set local file paths
         LOCAL_BAM="/scratch/$(basename "${aligned_bam}")"
         LOCAL_BAM_INDEX="/scratch/$(basename "${aligned_bam_index}")"
         LOCAL_REF_FASTA="/scratch/$(basename "$REF_FASTA")"
         LOCAL_REF_INDEX="/scratch/$(basename "$REF_INDEX")"
         LOCAL_TRGT_BED="/scratch/$(basename "$TRGT_BED")"
+        LOCAL_EXPECTED_MALE_BED="/scratch/$(basename "$EXPECTED_MALE_BED")"
+        LOCAL_EXPECTED_FEMALE_BED="/scratch/$(basename "$EXPECTED_FEMALE_BED")"
 
-        # Create JSON structure for trgt inputs
-        cat > /scratch/trgt_inputs.json << EOF
-        {
-          "trgt.sample_id": "$sample_id",
-          "trgt.aligned_bam": "$LOCAL_BAM",
-          "trgt.aligned_bam_index": "$LOCAL_BAM_INDEX",
-          "trgt.ref_fasta": "$LOCAL_REF_FASTA",
-          "trgt.ref_index": "$LOCAL_REF_INDEX",
-          "trgt.trgt_bed": "$LOCAL_TRGT_BED",
-          "trgt.out_prefix": "${sample_id}",
-          "trgt.sex": "${sex}",
-          "trgt.runtime_attributes": {
-            "backend": "HPC",
-            "preemptible_tries": 0,
-            "max_retries": 1,
-            "zones": "",
-            "cpuPlatform": "",
-            "gpuType": "",
-            "container_registry": "quay.io/pacbio"
+        echo "*************************"
+        echo "Starting TRGT tandem repeat genotyping for $sample_id"
+        echo "Space on agent: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
+        echo "Input Parameters:"
+        echo "  - sample_id: $sample_id"
+        echo "  - aligned_bam: $aligned_bam"
+        echo "  - fail reads BAM: ${fail_reads_bam:-<none>}"
+        echo "  - sex: $sex"
+        echo "  - output_folder: $output_folder"
+        echo "  - cache_udocker_images: $cache_udocker_images"
+        echo "*************************"
+
+        # Step 1: Prepare the TRGT catalog as upstream does (process_trgt_catalog): the catalog of
+        # the reference bundle carries INCLUDE_FAIL_READS flags that are removed for genotyping.
+        echo "================================================"
+        echo "🚀 STEP 1/2: Preparing TRGT catalog"
+        echo "================================================"
+
+        jq -n \
+          --arg trgt_catalog "$LOCAL_TRGT_BED" \
+          --arg ref_fasta "$LOCAL_REF_FASTA" \
+          --arg ref_index "$LOCAL_REF_INDEX" \
+          '{
+            "trgt_catalog": $trgt_catalog,
+            "ref_fasta": $ref_fasta,
+            "ref_index": $ref_index,
+            "out_prefix": "fail_reads_subset",
+            "runtime_attributes": {
+              "backend": "HPC",
+              "preemptible_tries": 0,
+              "max_retries": 1,
+              "zones": "",
+              "cpuPlatform": "",
+              "gpuType": "",
+              "container_registry": "quay.io/pacbio"
+            }
+          }' > /scratch/trgt_catalog_inputs.json
+
+        set +e
+        TRGT_CATALOG_OUTPUT=$(miniwdl run \
+          "${TASK_DIR}/wdl/process_trgt_catalog/process_trgt_catalog.wdl" \
+          --task filter_trgt_catalog \
+          --dir /scratch/trgt_catalog_step \
+          --runtime-cpu-max=$AGENT_CPU_CORES \
+          --runtime-memory-max=${AGENT_MEMORY_GB}G \
+          -i /scratch/trgt_catalog_inputs.json)
+        TRGT_CATALOG_EXIT_CODE=$?
+        set -e
+
+        if [ $TRGT_CATALOG_EXIT_CODE -ne 0 ]; then
+          echo "TRGT catalog preparation failed with exit code $TRGT_CATALOG_EXIT_CODE"
+          handle_miniwdl_failure $TRGT_CATALOG_EXIT_CODE /scratch/trgt_catalog_step/_LAST
+        fi
+
+        LOCAL_TRGT_CATALOG=$(echo "$TRGT_CATALOG_OUTPUT" | jq -r '.outputs."filter_trgt_catalog.full_catalog"')
+        if [ -z "$LOCAL_TRGT_CATALOG" ] || [ "$LOCAL_TRGT_CATALOG" = "null" ] || [ ! -f "$LOCAL_TRGT_CATALOG" ]; then
+          echo "Error: Could not find the prepared TRGT catalog in the output of filter_trgt_catalog"
+          echo "$TRGT_CATALOG_OUTPUT"
+          exit 1
+        fi
+        echo "Prepared TRGT catalog: $LOCAL_TRGT_CATALOG"
+
+        # Step 2: Run TRGT
+        echo "================================================"
+        echo "🚀 STEP 2/2: STARTING TRGT"
+        echo "================================================"
+        echo "📅 Server Time: $(date)"
+        echo "📁 Input Files:"
+        echo "  - BAM: $(basename "$LOCAL_BAM")"
+        echo "  - Fail reads BAM: ${LOCAL_FAIL_READS_BAM:-<none>}"
+        echo "  - Reference FASTA: $(basename "$LOCAL_REF_FASTA")"
+        echo "  - TRGT catalog: $(basename "$TRGT_BED") (prepared)"
+        echo "⚙️  Configuration:"
+        echo "  - Threads: $AGENT_CPU_CORES"
+        echo "  - Memory: ${AGENT_MEMORY_GB}G"
+        echo "  - Sex: $sex"
+        echo "================================================"
+
+        TRGT_START_TIME=$(date +%s)
+
+        # max_depth and min_read_quality are the values downstream.wdl passes to trgt_genotype
+        jq -n \
+          --arg sample_id "$sample_id" \
+          --arg sex "$sex" \
+          --arg aligned_bam "$LOCAL_BAM" \
+          --arg aligned_bam_index "$LOCAL_BAM_INDEX" \
+          --arg fail_reads_bam "$LOCAL_FAIL_READS_BAM" \
+          --arg fail_reads_bam_index "$LOCAL_FAIL_READS_BAM_INDEX" \
+          --arg ref_fasta "$LOCAL_REF_FASTA" \
+          --arg ref_index "$LOCAL_REF_INDEX" \
+          --arg trgt_bed "$LOCAL_TRGT_CATALOG" \
+          --arg expected_male_bed "$LOCAL_EXPECTED_MALE_BED" \
+          --arg expected_female_bed "$LOCAL_EXPECTED_FEMALE_BED" \
+          '{
+            "sample_id": $sample_id,
+            "sex": $sex,
+            "aligned_bam": $aligned_bam,
+            "aligned_bam_index": $aligned_bam_index,
+            "ref_fasta": $ref_fasta,
+            "ref_index": $ref_index,
+            "trgt_bed": $trgt_bed,
+            "expected_male_bed": $expected_male_bed,
+            "expected_female_bed": $expected_female_bed,
+            "out_prefix": $sample_id,
+            "max_depth": 150,
+            "min_read_quality": -1.0,
+            "runtime_attributes": {
+              "backend": "HPC",
+              "preemptible_tries": 0,
+              "max_retries": 1,
+              "zones": "",
+              "cpuPlatform": "",
+              "gpuType": "",
+              "container_registry": "quay.io/pacbio"
+            }
           }
-        }
-        EOF
+          + (if $fail_reads_bam != "" then {"fail_reads_bam": $fail_reads_bam, "fail_reads_bam_index": $fail_reads_bam_index} else {} end)' > /scratch/trgt_inputs.json
         cat /scratch/trgt_inputs.json
 
-        # Run trgt with miniwdl
         echo "Running TRGT..."
         set +e
         miniwdl run \
-          --task trgt \
           "${TASK_DIR}/wdl/wdl-common/wdl/tasks/trgt.wdl" \
+          --task trgt_genotype \
           --dir /scratch \
           --runtime-cpu-max=$AGENT_CPU_CORES \
           --runtime-memory-max=${AGENT_MEMORY_GB}G \
@@ -187,15 +293,44 @@ steps:
           handle_miniwdl_failure $TRGT_EXIT_CODE
         fi
 
-        echo "TRGT completed successfully"
-        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}" 
-        
-        # Copy udocker cache to output folder
-        if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
-          echo "Copying udocker cache to resources folder..."
-          mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
+        TRGT_END_TIME=$(date +%s)
+        TRGT_DURATION=$((TRGT_END_TIME - TRGT_START_TIME))
+        echo "================================================"
+        echo "✅ TRGT COMPLETED SUCCESSFULLY"
+        echo "================================================"
+        echo "⏱️  Execution Time: $((TRGT_DURATION / 3600))h $(((TRGT_DURATION % 3600) / 60))m $((TRGT_DURATION % 60))s"
+        echo "💾 Remaining Disk Space: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
+        echo "================================================"
+
+        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}"
+
+        # Update vspipeline_inputs.json with the TRGT VCF
+        TRGT_VCF="${output_folder}/${sample_id}.trgt.sorted.vcf.gz"
+        if [ -f "$TRGT_VCF" ]; then
+          if ! command -v python3 &> /dev/null; then
+            echo "Warning: python3 not available, skipping vspipeline_inputs.json update"
+          else
+            RELATIVE_PATH="${TRGT_VCF#${WORKSPACE_DIR}/}"
+            python3 "${TASK_DIR}/utils/vspipeline_utilities.py" update-vspipeline-json \
+              --input_dir "$output_folder" \
+              --sample "$sample_id" \
+              --file "$RELATIVE_PATH" \
+              --file_type multiverse \
+              --task_name trgt \
+              --scratch_dir /scratch || \
+              { echo "Warning: Failed to update vspipeline_inputs.json for TRGT, continuing..."; }
+          fi
         fi
 
+        # Copy udocker cache to output folder
+        if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
+          echo "Copying udocker cache to resources folder..."
+          mkdir -p "$UDOCKER_CACHE_DIR"
+          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
+        fi
+
+        echo "*************************"
         echo "TRGT tandem repeat genotyping completed successfully"
-        echo "Output files copied to: $output_folder" 
+        echo "Space on agent: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
+        echo "Output files copied to: $output_folder"
+        echo "*************************"
