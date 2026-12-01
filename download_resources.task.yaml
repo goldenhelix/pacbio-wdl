@@ -1,5 +1,5 @@
 name: Download PacBio Reference Data Resources
-description: Download reference data bundle for PacificBiosciences/HiFi-human-WGS-WDL
+description: Download the GRCh38 reference data bundle (v4.0.0) for PacificBiosciences/HiFi-human-WGS-WDL v4
 
 agent_requirements:
   cpu_cores: 0
@@ -17,10 +17,23 @@ parameters:
 steps:
 - name: WDL task
   type: cmd
-  description: Run the wdl workflow
+  description: Download and unpack the reference data bundle
   args:
       - |- # shell
         set -eu pipefail
+
+        # Reference data bundle of HiFi-human-WGS-WDL v4.x for GRCh38 (the raw files behind the
+        # upstream "reference data container"), https://doi.org/10.5281/zenodo.21517827
+        # 3,163,955,200 bytes, uncompressed tar. It unpacks to
+        #   <base>/hifi-wdl-resources-v4.0.0-GRCh38/GRCh38/
+        #     human_GRCh38_no_alt_analysis_set.fasta (+ .fai)
+        #     trgt/adotto_strchive_20250827.hg38.bed.gz
+        #     sawfish/annotation_and_common_cnv.hg38.bed.gz (+ .tbi)
+        #     sawfish/expected_cn.hg38.XX.bed, sawfish/expected_cn.hg38.XY.bed
+        #     methbat/cpgIslandExt.sorted.hg38.tsv
+        BUNDLE_NAME="hifi-wdl-resources-v4.0.0-GRCh38"
+        BUNDLE_URL="https://zenodo.org/records/21517827/files/${BUNDLE_NAME}.tar"
+        BUNDLE_MD5="78b32ceec4bf1cc0aaeb7221a949d53d"
 
         BASE_DIR="${target_directory}"
         if [ -z "$BASE_DIR" ]; then 
@@ -35,11 +48,34 @@ steps:
 
         echo "Starting Pac Bio WDL resources download..."
         echo "Base directory: $BASE_DIR"
+        echo "Bundle: $BUNDLE_URL"
 
         cd /scratch
-        curl  --silent https://zenodo.org/records/17086906/files/hifi-wdl-resources-v3.1.0.tar | tar --no-same-owner -m -xzf - -C "$BASE_DIR"
+        curl --silent --show-error --fail --location --output "/scratch/${BUNDLE_NAME}.tar" "$BUNDLE_URL"
 
-        find "$BASE_DIR/hifi-wdl-resources-v3.1.0" -name "*.tsv" -type f -exec sed -i "s|<prefix>|${BASE_DIR}|g" {} \;
-        find "$BASE_DIR/hifi-wdl-resources-v3.1.0" -name "*.tsv" -type f -exec sed -i "s|\$WORKSPACE_DIR|${WORKSPACE_DIR}|g" {} \;
-        
-        echo "PacBio WDL resources downloaded and processed successfully"
+        ACTUAL_MD5=$(md5sum "/scratch/${BUNDLE_NAME}.tar" | cut -d ' ' -f 1)
+        if [ "$ACTUAL_MD5" != "$BUNDLE_MD5" ]; then
+          echo "Error: checksum mismatch for the downloaded bundle (expected $BUNDLE_MD5, got $ACTUAL_MD5)"
+          echo "The download is incomplete or corrupt; please re-run this task"
+          exit 1
+        fi
+
+        tar --no-same-owner -m -xf "/scratch/${BUNDLE_NAME}.tar" -C "$BASE_DIR"
+        rm -f "/scratch/${BUNDLE_NAME}.tar"
+
+        for f in \
+          human_GRCh38_no_alt_analysis_set.fasta \
+          human_GRCh38_no_alt_analysis_set.fasta.fai \
+          trgt/adotto_strchive_20250827.hg38.bed.gz \
+          sawfish/annotation_and_common_cnv.hg38.bed.gz \
+          sawfish/annotation_and_common_cnv.hg38.bed.gz.tbi \
+          sawfish/expected_cn.hg38.XX.bed \
+          sawfish/expected_cn.hg38.XY.bed \
+          methbat/cpgIslandExt.sorted.hg38.tsv; do
+          if [ ! -f "$BASE_DIR/$BUNDLE_NAME/GRCh38/$f" ]; then
+            echo "Error: expected file missing after unpacking: $BASE_DIR/$BUNDLE_NAME/GRCh38/$f"
+            exit 1
+          fi
+        done
+
+        echo "PacBio WDL resources downloaded to $BASE_DIR/$BUNDLE_NAME"
