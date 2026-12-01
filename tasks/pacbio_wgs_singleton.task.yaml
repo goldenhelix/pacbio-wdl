@@ -1,15 +1,41 @@
 name: PacBio HiFi WGS Pipeline
-description: PacBio HiFi human whole genome sequencing pipeline for individual samples.
+description: PacBio HiFi human whole genome sequencing pipeline for individual samples (upstream singleton.wdl v4.1.0 run as one task, GRCh38).
+
+# Runs the vendored upstream entry point, tasks/wdl/singleton.wdl, in a single miniwdl run with
+# the upstream step order, tool versions and output names (<sample>.GRCh38.*). Unlike the staged
+# PacBio WGS Singleton workflow it does not use the downloaded reference bundle: since v4 the
+# upstream workflow unpacks its reference data from a container image,
+#   quay.io/pacbio/workflow-data-container-hifi-human-wgs-wdl-grch38:4.0.0
+# which must be pullable from the agent like the tool images (see README.md).
+#
+# Upstream sizes some steps above a 32-core / 64 GB agent (HiPhase asks for 96 GiB, call_variants
+# for up to 64 threads); miniwdl caps every request to the cores and memory of the agent.
 
 agent_requirements:
-  cpu_cores: 64
-  memory_gb: 128
+  cpu_cores: 32
+  memory_gb: 64
+
+alternative_agent_requirements:
+  32 Cores 64 GB:
+    cpu_cores: 32
+    memory_gb: 64
+    description: Fits a 32-core / 64 GB agent (requests above that are capped)
+  64 Cores 128 GB:
+    cpu_cores: 64
+    memory_gb: 128
+    description: Covers the largest upstream request (HiPhase, 96 GiB)
 
 parameters:
   - name: input_file
     label: HiFi uBAM Input
     help: Unaligned BAM (uBAM) PacBio HiFi reads
     type: file
+
+  - name: fail_reads_file
+    label: Fail Reads uBAM Input
+    help: Optional unaligned BAM of fail reads; reads from the regions flagged in the TRGT catalog are added to TRGT genotyping
+    type: file
+    optional: true
 
   - name: output_folder
     label: Output Folder
@@ -20,13 +46,48 @@ parameters:
     label: Sample ID
     type: string
 
-  - name: sex
-    label: Sex
+  - name: configuration
+    label: Configuration
     type: enum
+    value: "stock"
+    choices: [stock, optimized]
+    help: "stock: the upstream workflow unchanged. optimized: pbmm2 align with -r 500, the Golden Helix build of DeepVariant 1.10.0 in the selected DeepVariant Mode, and more make_examples tasks running at a time."
+
+  - name: deepvariant_mode
+    label: DeepVariant Mode
+    type: enum
+    value: "fast"
+    choices: [fast, fast_no_promotion, fast_high_sensitivity, exact]
+    help: "Only used by the optimized configuration. fast: reduced-precision OpenVINO inference and promotion of near-miss sites to calls (margins 2 for SNPs, 4 for indels). fast_no_promotion: the same inference without promotion. fast_high_sensitivity: wider promotion margins (4 / 6). exact: output identical to upstream DeepVariant 1.10.0."
+
+  - name: deepvariant_image
+    label: DeepVariant Container Image
+    type: string
     optional: true
-    choices:
-      - MALE
-      - FEMALE
+    group: Advanced Options
+    help: "Full container image reference (registry/repository:tag) used for all DeepVariant steps. Leave blank for the default of the configuration: google/deepvariant:1.10.0 (stock) or registry.goldenhelix.com/public/deepvariant-gh:1.10.0-gh4 (optimized)."
+
+  - name: deepvariant_mode_interface
+    label: DeepVariant Mode Interface
+    type: enum
+    value: "wrappers"
+    choices: [wrappers, flags]
+    group: Advanced Options
+    help: "Only used by the optimized configuration. wrappers: run the dv_* wrappers of the image with DV_MODE set to the mode (needs deepvariant-gh 1.10.0-gh4 or later). flags: run the regular binaries and pass the flags of the mode explicitly (also works with 1.10.0-gh3)."
+
+  - name: make_examples_mem_gb_per_task
+    label: make_examples Memory per Task (GB)
+    type: string
+    optional: true
+    group: Advanced Options
+    help: "Memory reserved in GB for one make_examples task; it decides how many of the 64 tasks run at a time. Leave blank for 3.0 (stock) or 1.5 (optimized)."
+
+  - name: pbmm2_extra_args
+    label: Extra pbmm2 align Arguments
+    type: string
+    optional: true
+    group: Advanced Options
+    help: "Extra arguments added to the pbmm2 align options of the main alignment. Leave blank for the default of the configuration: none (stock) or -r 500 (optimized)."
 
   - name: cache_udocker_images
     label: Cache Udocker Image
@@ -40,86 +101,118 @@ steps:
   description: Run the wdl workflow
   args:
       - |- # shell
-        set -exvuo pipefail
-        
-        # Extract task name from current working directory
-        # TASK_NAME=$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$PWD")")")")")
-        
+        set -euo pipefail
+
         # Function to handle miniwdl failure
         handle_miniwdl_failure() {
           local exit_code=$1
           echo "MiniWDL run failed with exit code $exit_code"
           echo "Capturing debug information..."
-          bash "$TASK_DIR/utils/miniwdl-debug-capture.sh" /scratch/_LAST "$output_folder"
+          bash "$TASK_DIR/utils/miniwdl-debug-capture.sh" /scratch/_LAST "$output_folder" "${TASK_NAME:-pacbio_wgs_singleton}"
           exit $exit_code
         }
-        
-        # Set up resource paths based on resources_path
-        BASE_DIR="$WORKSPACE_DIR/${RESOURCES_PATH}"
-        RESOURCES_DIR="$BASE_DIR/hifi-wdl-resources-v3.1.0"
-        REF_MAP_FILE="$RESOURCES_DIR/GRCh38.ref_map.v3p0p0.template.tsv"
-        
+
         # Set environment variables for miniwdl
         export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
         export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
-        
-        # Verify resource files exist
-        if [ ! -f "$REF_MAP_FILE" ]; then
-          echo "Error: Reference map file not found at $REF_MAP_FILE"
-          echo "Please ensure the PacBio WDL resources have been downloaded using the Download PacBio Reference Data Resources task"
-          exit 1
-        fi
-        
+
+        # Configuration (stock or optimized); defined in utils/configuration.sh
+        source "$TASK_DIR/utils/configuration.sh"
+        resolve_pbmm2_configuration
+        resolve_deepvariant_configuration
+
+        # Udocker layer cache, keyed by the vendored WDL release and the DeepVariant image
+        UDOCKER_CACHE_KEY=$(printf '%s' "$EFFECTIVE_DEEPVARIANT_IMAGE" | tr -c 'A-Za-z0-9._-' '_')
+        UDOCKER_CACHE_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME:-pacbio_wgs_singleton}_wdl-v4.1.0_${UDOCKER_CACHE_KEY}"
+
+        FAIL_READS_FILE="${fail_reads_file:-}"
+
+        echo "*************************"
+        echo "Starting the PacBio HiFi WGS pipeline (singleton.wdl v4.1.0) for $sample_id"
+        echo "Space on agent: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
+        echo "Input Parameters:"
+        echo "  - sample_id: $sample_id"
+        echo "  - input_file: $input_file"
+        echo "  - fail_reads_file: ${FAIL_READS_FILE:-<none>}"
+        echo "  - output_folder: $output_folder"
+        echo "  - cache_udocker_images: $cache_udocker_images"
+        echo "  - Threads: $AGENT_CPU_CORES"
+        echo "  - Memory: ${AGENT_MEMORY_GB}G"
+        echo "  - pbmm2 align extra arguments: ${PBMM2_EXTRA_ARGS:-<none>}"
+        print_deepvariant_configuration
+        echo "*************************"
+
         # Pull udocker layers from cache if requested
-        if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
+        if [ -d "$UDOCKER_CACHE_DIR" ]; then
           echo "Pulling udocker image from cache..."
           mkdir -p /scratch/.udocker
-          cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
+          cp -R "$UDOCKER_CACHE_DIR"/* /scratch/.udocker/ || \
             { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
         fi
-        
-        # Create JSON structure using environment variables
-        cat > /scratch/inputs.json << EOF
-        {
-            "humanwgs_singleton.sample_id": "$sample_id",
-            "humanwgs_singleton.sex": "$sex",
-            "max_reads_per_alignment_chunk": 0,
-            "humanwgs_singleton.hifi_reads": [
-              "$input_file"
-            ],
-            "humanwgs_singleton.phenotypes": "",
-            "humanwgs_singleton.ref_map_file": "$REF_MAP_FILE",
+
+        # Workflow inputs. Alignment chunking only pays off when the 16 chunks can run in
+        # parallel on several nodes, so it is off on a single agent. The configuration reaches
+        # the DeepVariant and pbmm2 tasks as nested call inputs; nothing is added for stock except
+        # the make_examples memory reservation and the thread limit of call_variants.
+        jq -n \
+          --arg sample_id "$sample_id" \
+          --arg hifi_reads "$input_file" \
+          --arg fail_reads "$FAIL_READS_FILE" \
+          --arg pbmm2_extra_args "$PBMM2_EXTRA_ARGS" \
+          --argjson max_nproc "$AGENT_CPU_CORES" \
+          --argjson deepvariant_inputs "$(deepvariant_wdl_inputs "humanwgs_singleton.upstream.deepvariant.")" \
+          '{
+            "humanwgs_singleton.sample_id": $sample_id,
+            "humanwgs_singleton.hifi_reads": [$hifi_reads],
+            "humanwgs_singleton.ref_name": "GRCh38",
+            "humanwgs_singleton.use_alignment_chunking": false,
             "humanwgs_singleton.backend": "HPC",
-            "humanwgs_singleton.preemptible": true
-        }
-        EOF
+            "humanwgs_singleton.preemptible": false,
+            "humanwgs_singleton.upstream.deepvariant.max_nproc": $max_nproc
+          }
+          + (if $fail_reads != "" then {"humanwgs_singleton.fail_reads": [$fail_reads]} else {} end)
+          + (if $pbmm2_extra_args != "" then {"humanwgs_singleton.upstream.pbmm2.pbmm2_align_wgs.extra_args": $pbmm2_extra_args} else {} end)
+          + $deepvariant_inputs' > /scratch/inputs.json
         cat /scratch/inputs.json
 
         # Run miniwdl and capture exit code, but don't exit on failure
+        START_TIME=$(date +%s)
         set +e
         miniwdl run \
           "${TASK_DIR}/wdl/singleton.wdl" \
           --dir /scratch \
           --runtime-cpu-max=$AGENT_CPU_CORES \
           --runtime-memory-max=${AGENT_MEMORY_GB}G \
-          -i /scratch/inputs.json 
-        
+          -i /scratch/inputs.json
+
         MINIWDL_EXIT_CODE=$?
         set -e
 
-        # Copy udocker cache to output folder
-        if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
-          echo "Copying udocker cache to resources folder..."
-          mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
-        fi
+        DURATION=$(( $(date +%s) - START_TIME ))
+        echo "⏱️  Execution Time: $((DURATION / 3600))h $(((DURATION % 3600) / 60))m $((DURATION % 60))s"
 
-        # Process all files and values in outputs.json
-        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "$sample_id" 
+        # Per-call timing of the top-level calls (the calls of the upstream and downstream
+        # sub-workflows are in their own run directories below /scratch/_LAST)
+        bash "$TASK_DIR/utils/miniwdl-call-timing.sh" /scratch/_LAST || true
+
+        # Copy udocker cache to output folder
+        if [ "$cache_udocker_images" = true ] && [ ! -d "$UDOCKER_CACHE_DIR" ]; then
+          echo "Copying udocker cache to resources folder..."
+          mkdir -p "$UDOCKER_CACHE_DIR"
+          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
+        fi
 
         if [ $MINIWDL_EXIT_CODE -ne 0 ]; then
           echo "MiniWDL run failed with exit code $MINIWDL_EXIT_CODE"
           handle_miniwdl_failure $MINIWDL_EXIT_CODE
         fi
+
+        # Process all files and values in outputs.json
+        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "$sample_id"
+
+        echo "*************************"
+        echo "PacBio HiFi WGS pipeline completed successfully"
+        echo "Output files copied to: $output_folder"
+        echo "*************************"
