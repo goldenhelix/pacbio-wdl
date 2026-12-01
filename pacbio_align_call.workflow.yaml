@@ -10,6 +10,10 @@ description: Align PacBio HiFi reads with pbmm2 and call small variants with Dee
 # additionally log the wall time of every WDL call (index build, alignment, make_examples
 # shards, call_variants, postprocess_variants).
 #
+# The Configuration parameter (pbmm2 Alignment stage) is the one of the full workflow:
+#   stock      upstream pbmm2 align and google/deepvariant:1.10.0, commands as upstream runs them
+#   optimized  pbmm2 align -r 500 and the Golden Helix DeepVariant build in the DeepVariant Mode
+#
 # Rows with failed_target=true in the manifest are still processed by the pbmm2 stage
 # (they produce <sample>.GRCh38.baited_fail_reads.bam) but are not merged or called here.
 # Leave them out of the manifest when only alignment and small variant calling are wanted.
@@ -72,6 +76,13 @@ stages:
         type: stage
         stage: Prepare Directories
         stage_parameter_expression: "${output_folder}"
+
+      - name: configuration
+        label: Configuration
+        type: enum
+        value: "stock"
+        choices: [stock, optimized]
+        help: "stock: pbmm2 and DeepVariant exactly as upstream HiFi-human-WGS-WDL v4.1.0 runs them (google/deepvariant:1.10.0). optimized: pbmm2 align with -r 500 and the Golden Helix build of DeepVariant 1.10.0 in the selected DeepVariant Mode."
 
       - name: cache_udocker_images
         label: Cache Udocker Image
@@ -142,8 +153,28 @@ stages:
         stage: Merge BAMs
         stage_parameter_expression: "${cache_udocker_images}"
 
+      - name: configuration
+        label: Configuration
+        type: stage
+        stage: pbmm2 Alignment
+        stage_parameter_expression: "${configuration}"
+
+      - name: deepvariant_mode
+        label: DeepVariant Mode
+        type: enum
+        value: "fast"
+        choices: [fast, fast_no_promotion, fast_high_sensitivity, exact]
+        help: "Only used by the optimized configuration. fast: reduced-precision OpenVINO inference and promotion of near-miss sites to calls (margins 2 for SNPs, 4 for indels). fast_no_promotion: the same inference without promotion. fast_high_sensitivity: wider promotion margins (4 / 6). exact: output identical to upstream DeepVariant 1.10.0."
+
       - name: deepvariant_image
         label: DeepVariant Container Image
         type: string
         optional: true
-        help: "Full container image reference (registry/repository:tag) for all DeepVariant steps, for example registry.goldenhelix.com/public/deepvariant-gh:1.10.0-gh3. Leave blank for the upstream default, google/deepvariant:1.10.0."
+        help: "Full container image reference (registry/repository:tag) for all DeepVariant steps. Leave blank for the default of the configuration: google/deepvariant:1.10.0 (stock) or registry.goldenhelix.com/public/deepvariant-gh:1.10.0-gh4 (optimized)."
+
+      - name: deepvariant_mode_interface
+        label: DeepVariant Mode Interface
+        type: enum
+        value: "wrappers"
+        choices: [wrappers, flags]
+        help: "Only used by the optimized configuration. wrappers: use the dv_* wrappers of the image with DV_MODE (deepvariant-gh 1.10.0-gh4 or later). flags: pass the flags of the mode to the regular binaries (also works with 1.10.0-gh3)."

@@ -1,8 +1,21 @@
 name: PacBio WGS Singleton
 description: Run PacBio WGS analysis on a single sample.
 
-selected_requirements_configuration: Nominal Genomes
+# Staged version of the upstream HiFi-human-WGS-WDL v4.1.0 singleton workflow (GRCh38), in the
+# upstream step order:
+#   pbmm2 -> merge -> mosdepth, DeepVariant, Paraphase, Mitorsaw, Kivvi -> Sawfish
+#   -> HiPhase (small variants + structural variants, haplotagged BAM)
+#   -> TRGT (on the haplotagged BAM, plus baited fail reads), MethBat, statistics, StarPhase
+# The Configuration parameter (pbmm2 Alignment stage) selects between
+#   stock      upstream pbmm2 align and google/deepvariant:1.10.0, commands as upstream runs them
+#   optimized  pbmm2 align -r 500 and the Golden Helix DeepVariant build in the DeepVariant Mode
+# Everything else is identical between the two, so the same manifest can be run once with each
+# (into two different output folders) for a comparison. See README.md.
+
+selected_requirements_configuration: 32 Cores 64 GB
 requirements_configurations:
+  - name: 32 Cores 64 GB
+    description: Every stage fits a 32-core / 64 GB agent
   - name: Nominal Genomes
     description: Standard requirements for typical genome analysis
   - name: High Depth Genomes
@@ -57,6 +70,13 @@ stages:
         type: stage
         stage: Prepare Directories
         stage_parameter_expression: "${output_folder}"
+
+      - name: configuration
+        label: Configuration
+        type: enum
+        value: "stock"
+        choices: [stock, optimized]
+        help: "stock: pbmm2 and DeepVariant exactly as upstream HiFi-human-WGS-WDL v4.1.0 runs them (google/deepvariant:1.10.0). optimized: pbmm2 align with -r 500 and the Golden Helix build of DeepVariant 1.10.0 in the selected DeepVariant Mode. All other stages are the same."
 
       - name: cache_udocker_images
         label: Cache Udocker Image
@@ -126,6 +146,32 @@ stages:
         type: stage
         stage: Merge BAMs
         stage_parameter_expression: "${cache_udocker_images}"
+
+      - name: configuration
+        label: Configuration
+        type: stage
+        stage: pbmm2 Alignment
+        stage_parameter_expression: "${configuration}"
+
+      - name: deepvariant_mode
+        label: DeepVariant Mode
+        type: enum
+        value: "fast"
+        choices: [fast, fast_no_promotion, fast_high_sensitivity, exact]
+        help: "Only used by the optimized configuration. fast: reduced-precision OpenVINO inference and promotion of near-miss sites to calls (margins 2 for SNPs, 4 for indels). fast_no_promotion: the same inference without promotion. fast_high_sensitivity: wider promotion margins (4 / 6). exact: output identical to upstream DeepVariant 1.10.0."
+
+      - name: deepvariant_image
+        label: DeepVariant Container Image
+        type: string
+        optional: true
+        help: "Full container image reference (registry/repository:tag) for all DeepVariant steps. Leave blank for the default of the configuration: google/deepvariant:1.10.0 (stock) or registry.goldenhelix.com/public/deepvariant-gh:1.10.0-gh4 (optimized)."
+
+      - name: deepvariant_mode_interface
+        label: DeepVariant Mode Interface
+        type: enum
+        value: "wrappers"
+        choices: [wrappers, flags]
+        help: "Only used by the optimized configuration. wrappers: use the dv_* wrappers of the image with DV_MODE (deepvariant-gh 1.10.0-gh4 or later). flags: pass the flags of the mode to the regular binaries (also works with 1.10.0-gh3)."
 
   - name: mosdepth
     description: Calculate depth of coverage for BAM.
@@ -197,79 +243,6 @@ stages:
         stage: Merge BAMs
         stage_parameter_expression: "${cache_udocker_images}"
 
-  - name: Merge in Failed Reads
-    description: Merge BAM files for a given sample. 
-    task_path: tasks/merge_bams.task.yaml
-    depends_on:
-      - Sawfish
-      - mosdepth
-      - Paraphase
-      - Mitorsaw
-
-    glob_parameter:
-      label: Input Folder
-      path:
-        type: stage
-        stage: pbmm2 Alignment
-        parameter: output_folder
-      glob_ex: '**/*.*.bam'
-      output_parameters:
-        - task_parameter_name: sample_id
-          expression: '${2}'
-
-    task_parameters:
-      - name: input_folder
-        label: Input Folder
-        type: stage
-        stage: Prepare Directories
-        stage_parameter_expression: "${output_folder}"
-        supports_location_mode: 'read_only'
-
-      - name: merge_failed_reads
-        label: Merge Failed Reads
-        type: stage
-        stage: Merge in Failed Reads
-        stage_parameter_expression: "true"
-
-      - name: cache_udocker_images
-        label: Cache Udocker Image
-        type: stage
-        stage: pbmm2 Alignment
-        stage_parameter_expression: "${cache_udocker_images}"
-        value: true
-
-  - name: TRGT
-    description: Genotype tandem repeats from aligned reads using TRGT.
-    task_path: tasks/trgt.task.yaml
-    depends_on:
-      - Merge in Failed Reads
-
-    glob_parameter:
-      label: Alignment Folder
-      path: 
-        type: stage
-        stage: Merge in Failed Reads
-        parameter: input_folder
-      glob_ex: '**/*.aligned.bam'
-      output_parameters:
-        - task_parameter_name: aligned_bam
-          expression: '${0}'
-        - task_parameter_name: sample_id
-          expression: '${2}'
-
-    task_parameters:
-      - name: output_folder
-        label: Output Folder
-        type: stage
-        stage: Merge in Failed Reads
-        stage_parameter_expression: "${input_folder}"
-
-      - name: cache_udocker_images
-        label: Cache Udocker Image
-        type: stage
-        stage: pbmm2 Alignment
-        stage_parameter_expression: "${cache_udocker_images}"
-
   - name: Paraphase
     description: Haplotype genes in hard to align regions using Paraphase.
     task_path: tasks/paraphase.task.yaml
@@ -335,11 +308,50 @@ stages:
         stage: Merge BAMs
         stage_parameter_expression: "${cache_udocker_images}"
 
+  - name: Kivvi
+    description: Genotype the LPA KIV-2 and D4Z4 repeats using Kivvi.
+    task_path: tasks/kivvi.task.yaml
+    depends_on:
+      - Merge BAMs
+
+    glob_parameter:
+      label: Alignment Folder
+      path: 
+        type: stage
+        stage: Merge BAMs
+        parameter: input_folder
+      glob_ex: '**/*.aligned.bam'
+      output_parameters:
+        - task_parameter_name: aligned_bam
+          expression: '${0}'
+        - task_parameter_name: sample_id
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: Merge BAMs
+        stage_parameter_expression: "${input_folder}"
+
+      - name: cache_udocker_images
+        label: Cache Udocker Image
+        type: stage
+        stage: Merge BAMs
+        stage_parameter_expression: "${cache_udocker_images}"
+
+  # HiPhase replaces the aligned BAM and the unphased VCFs in the output folder with the
+  # haplotagged BAM and the phased VCFs, so it runs after every stage that reads the aligned BAM.
   - name: HiPhase
-    description: Phase VCFs and haplotag BAMs with HiPhase.
+    description: Phase small and structural variant VCFs and haplotag BAMs with HiPhase.
     task_path: tasks/hiphase.task.yaml
     depends_on:
-      - TRGT
+      - DeepVariant
+      - Sawfish
+      - mosdepth
+      - Paraphase
+      - Mitorsaw
+      - Kivvi
       
     glob_parameter:
       label: Alignment Folder
@@ -360,6 +372,47 @@ stages:
         type: stage
         stage: Prepare Directories
         stage_parameter_expression: "${output_folder}"
+
+      - name: cache_udocker_images
+        label: Cache Udocker Image
+        type: stage
+        stage: pbmm2 Alignment
+        stage_parameter_expression: "${cache_udocker_images}"
+
+  # Upstream v4: TRGT genotypes the haplotagged BAM; the baited fail reads of the sample
+  # (<sample>.GRCh38.baited_fail_reads.bam, from failed_target rows of the manifest) are picked up
+  # from the same folder and passed to TRGT separately instead of being merged into the BAM.
+  - name: TRGT
+    description: Genotype tandem repeats from haplotagged reads using TRGT.
+    task_path: tasks/trgt.task.yaml
+    depends_on:
+      - HiPhase
+
+    glob_parameter:
+      label: Alignment Folder
+      path: 
+        type: stage
+        stage: HiPhase
+        parameter: output_folder
+      glob_ex: '**/*.haplotagged.bam'
+      output_parameters:
+        - task_parameter_name: aligned_bam
+          expression: '${0}'
+        - task_parameter_name: sample_id
+          expression: '${2}'
+
+    task_parameters:
+      - name: output_folder
+        label: Output Folder
+        type: stage
+        stage: HiPhase
+        stage_parameter_expression: "${output_folder}"
+
+      - name: cache_udocker_images
+        label: Cache Udocker Image
+        type: stage
+        stage: pbmm2 Alignment
+        stage_parameter_expression: "${cache_udocker_images}"
 
   - name: CpG and MethBat Analysis
     description: Generate CpG methylation scores and perform methylation analysis.
@@ -484,6 +537,7 @@ stages:
       - Mitorsaw
       - CpG and MethBat Analysis
       - HiPhase
+      - TRGT
     
     task_parameters:
       - name: input_folder
