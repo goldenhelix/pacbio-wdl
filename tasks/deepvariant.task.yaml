@@ -17,7 +17,7 @@ alternative_agent_requirements:
   32 Cores 64 GB:
     cpu_cores: 32
     memory_gb: 64
-    description: Fits a 32-core / 64 GB agent (make_examples runs 4 of its 8 shards at a time)
+    description: Fits a 32-core / 64 GB agent (make_examples runs 16 tasks at a time in the stock configuration, 32 in the optimized one)
 
 parameters:
   - name: sample_id
@@ -40,12 +40,41 @@ parameters:
     value: true
     group: Advanced Options
 
+  - name: configuration
+    label: Configuration
+    type: enum
+    value: "stock"
+    choices: [stock, optimized]
+    help: "stock: upstream DeepVariant (google/deepvariant:1.10.0) run exactly as HiFi-human-WGS-WDL v4.1.0 runs it. optimized: the Golden Helix build of DeepVariant 1.10.0 in the selected DeepVariant Mode, with more make_examples tasks running at a time."
+
+  - name: deepvariant_mode
+    label: DeepVariant Mode
+    type: enum
+    value: "fast"
+    choices: [fast, fast_no_promotion, fast_high_sensitivity, exact]
+    help: "Only used by the optimized configuration. fast: reduced-precision OpenVINO inference and promotion of near-miss sites to calls (margins 2 for SNPs, 4 for indels). fast_no_promotion: the same inference without promotion. fast_high_sensitivity: wider promotion margins (4 / 6). exact: output identical to upstream DeepVariant 1.10.0."
+
   - name: deepvariant_image
     label: DeepVariant Container Image
     type: string
     optional: true
     group: Advanced Options
-    help: "Full container image reference (registry/repository:tag) used for all DeepVariant steps. Leave blank for the upstream default, google/deepvariant:1.10.0. The image must provide make_examples, call_variants and postprocess_variants under /opt/deepvariant/bin, the PacBio model at /opt/models/pacbio, and GNU parallel, tar and bcftools, as the google image does."
+    help: "Full container image reference (registry/repository:tag) used for all DeepVariant steps. Leave blank for the default of the configuration: google/deepvariant:1.10.0 (stock) or registry.goldenhelix.com/public/deepvariant-gh:1.10.0-gh4 (optimized). The image must provide make_examples, call_variants and postprocess_variants under /opt/deepvariant/bin, the PacBio model at /opt/models/pacbio, and GNU parallel, tar and bcftools, as the google image does."
+
+  - name: deepvariant_mode_interface
+    label: DeepVariant Mode Interface
+    type: enum
+    value: "wrappers"
+    choices: [wrappers, flags]
+    group: Advanced Options
+    help: "Only used by the optimized configuration. wrappers: run the dv_make_examples, dv_call_variants and dv_postprocess_variants wrappers of the image with DV_MODE set to the mode (needs deepvariant-gh 1.10.0-gh4 or later). flags: run the regular binaries and pass the flags of the mode explicitly (also works with 1.10.0-gh3, which has no wrappers)."
+
+  - name: make_examples_mem_gb_per_task
+    label: make_examples Memory per Task (GB)
+    type: string
+    optional: true
+    group: Advanced Options
+    help: "Memory budget in GB for one make_examples task; it decides how many of the 64 tasks run at a time (in groups of 8, limited by the cores and memory of the agent). Leave blank for 3.0 (stock) or 1.5 (optimized)."
 
 steps:
 - name: deepvariant
@@ -71,20 +100,23 @@ steps:
         # Set up environment
 
         # Resources path
-        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
+        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
 
         # Set environment variables
         export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
-        export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
 
-        # DeepVariant container image. An empty deepvariant_image keeps the default of the
-        # vendored WDL ("google/deepvariant:<deepvariant_version>"); the value below is only
-        # used for logging and for the udocker cache key in that case.
-        DEFAULT_DEEPVARIANT_IMAGE="google/deepvariant:1.10.0"
-        DEEPVARIANT_IMAGE="${deepvariant_image:-}"
-        EFFECTIVE_DEEPVARIANT_IMAGE="${DEEPVARIANT_IMAGE:-$DEFAULT_DEEPVARIANT_IMAGE}"
+        # Configuration: stock (upstream image and commands) or optimized (Golden Helix build of
+        # DeepVariant in the selected mode). utils/configuration.sh defines both and translates
+        # the task parameters into optional inputs of the vendored deepvariant.wdl; the stock
+        # configuration leaves all of them at their upstream defaults.
+        source "$TASK_DIR/utils/configuration.sh"
+        resolve_deepvariant_configuration
+
+        # make_examples runs as 8 WDL calls of 8 tasks each and is the only scattered call of the
+        # workflow, so the task concurrency is the number of make_examples calls running at a time.
+        export MINIWDL__SCHEDULER__TASK_CONCURRENCY=$ME_CONCURRENT_CALLS
 
         # Udocker layer cache, keyed by the image so that switching images neither restores the
         # layers of another image nor leaves the new image uncached (a cache is only ever written
@@ -137,6 +169,9 @@ steps:
         echo "  - aligned_bam: $aligned_bam"
         echo "  - output_folder: $output_folder"
         echo "  - cache_udocker_images: $cache_udocker_images"
+        echo "  - configuration: $CONFIGURATION"
+        echo "  - deepvariant_mode: $DV_MODE_NAME"
+        echo "  - deepvariant_mode_interface: $DV_MODE_INTERFACE"
         echo "  - deepvariant_image: ${DEEPVARIANT_IMAGE:-<default>}"
         echo "*************************"
 
@@ -162,7 +197,7 @@ steps:
         echo "  - Threads: $AGENT_CPU_CORES"
         echo "  - Memory: ${AGENT_MEMORY_GB}G"
         echo "  - GPU: false"
-        echo "  - Container Image: $EFFECTIVE_DEEPVARIANT_IMAGE"
+        print_deepvariant_configuration
         echo "  - Udocker Cache: $UDOCKER_CACHE_DIR"
         echo "================================================"
         
@@ -178,7 +213,7 @@ steps:
           --arg ref_name "GRCh38" \
           --argjson gpu false \
           --argjson max_nproc "$AGENT_CPU_CORES" \
-          --arg docker_image "$DEEPVARIANT_IMAGE" \
+          --argjson configuration_inputs "$(deepvariant_wdl_inputs "deepvariant.")" \
           '{
             "deepvariant.sample_id": $sample_id,
             "deepvariant.aligned_bams": $aligned_bams,
@@ -198,7 +233,9 @@ steps:
               "container_registry": "quay.io/pacbio"
             }
           }
-          + (if $docker_image != "" then {"deepvariant.docker_image": $docker_image} else {} end)' > /scratch/inputs.json
+          + $configuration_inputs' > /scratch/inputs.json
+        echo "WDL inputs:"
+        cat /scratch/inputs.json
 
         # Run miniwdl and capture exit code, but don't exit on failure
         echo "Running DeepVariant variant calling..."
@@ -219,7 +256,11 @@ steps:
         DEEPVARIANT_DURATION_SEC=$((DEEPVARIANT_DURATION % 60))
         
         echo "================================================"
-        echo "✅ DEEPVARIANT VARIANT CALLING COMPLETED SUCCESSFULLY"
+        if [ $MINIWDL_EXIT_CODE -eq 0 ]; then
+          echo "✅ DEEPVARIANT VARIANT CALLING COMPLETED SUCCESSFULLY"
+        else
+          echo "❌ DEEPVARIANT VARIANT CALLING FAILED"
+        fi
         echo "================================================"
         echo "⏱️  Execution Time: ${DEEPVARIANT_DURATION_HOUR}h ${DEEPVARIANT_DURATION_MIN}m ${DEEPVARIANT_DURATION_SEC}s"
         echo "💾 Remaining Disk Space: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
@@ -235,13 +276,29 @@ steps:
           cp -r /scratch/.udocker/layers /scratch/.udocker/repos "$UDOCKER_CACHE_DIR" 2>/dev/null || true
         fi
 
-        # Process all files and values in outputs.json
-        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "$sample_id" 
-
         if [ $MINIWDL_EXIT_CODE -ne 0 ]; then
           echo "MiniWDL run failed with exit code $MINIWDL_EXIT_CODE"
           handle_miniwdl_failure $MINIWDL_EXIT_CODE
         fi
+
+        # Copy the outputs. The WDL names them as upstream does, <sample>.GRCh38.small_variants.*;
+        # the other tasks of this repository expect them without the reference name.
+        mkdir -p "$output_folder"
+        for output_key in vcf vcf_index gvcf gvcf_index; do
+          output_file=$(jq -r --arg k "deepvariant.$output_key" '.[$k] // empty' /scratch/_LAST/outputs.json)
+          if [ -z "$output_file" ] || [ ! -f "$output_file" ]; then
+            if [ "$output_key" = "vcf" ] || [ "$output_key" = "vcf_index" ]; then
+              echo "Error: DeepVariant output '$output_key' not found in /scratch/_LAST/outputs.json"
+              exit 1
+            fi
+            continue
+          fi
+          output_name=$(basename "$output_file")
+          output_name="${output_name/#${sample_id}.GRCh38./${sample_id}.}"
+          echo "Copying file: $output_file to $output_folder/$output_name"
+          cp "$output_file" "$output_folder/$output_name"
+          sync "$output_folder/$output_name" 2>/dev/null || true
+        done
         
         echo "*************************"
         echo "DeepVariant variant calling completed successfully"

@@ -43,12 +43,26 @@ parameters:
     type: directory
     supports_location_mode: 'no_append'
 
+  - name: configuration
+    label: Configuration
+    type: enum
+    value: "stock"
+    choices: [stock, optimized]
+    help: "stock: pbmm2 align exactly as HiFi-human-WGS-WDL v4.1.0 runs it. optimized: the same command with the chaining/alignment bandwidth set to 500 (-r 500), which aligns about 1.4x faster. Failed target reads are always aligned with the stock command."
+
   - name: use_alignment_chunking
     label: Use Alignment Chunking
     type: boolean
     value: false
     group: Advanced Options
     help: "If enabled, the uBAM is indexed with pbindex and aligned as 16 chunks (upstream v4 default), each producing its own aligned BAM for the Merge BAMs task. Chunks only run in parallel when the agent has more than 32 cores; leave disabled on a single 32-core agent. Ignored for failed target reads and for inputs that are already aligned."
+
+  - name: pbmm2_extra_args
+    label: Extra pbmm2 align Arguments
+    type: string
+    optional: true
+    group: Advanced Options
+    help: "Extra arguments added to the pbmm2 align options of the main alignment. Leave blank for the default of the configuration: none (stock) or -r 500 (optimized)."
 
   - name: cache_udocker_images
     label: Cache Udocker Image
@@ -77,13 +91,19 @@ steps:
         }
         
         # Set up resource paths based on resources_path
-        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
+        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
 
         # Set environment variables for miniwdl
         export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
         export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
+
+        # Configuration: stock runs the upstream pbmm2 align command unchanged; optimized adds
+        # "-r 500" through the optional extra_args input of pbmm2_align_wgs. Both are defined in
+        # utils/configuration.sh.
+        source "$TASK_DIR/utils/configuration.sh"
+        resolve_pbmm2_configuration
 
         # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
         # containers of an older release is not restored (it is only ever written once per key).
@@ -123,6 +143,8 @@ steps:
         echo "  - cache_udocker_images: $cache_udocker_images"
         echo "  - failed_target: $failed_target"
         echo "  - use_alignment_chunking: $use_alignment_chunking"
+        echo "  - configuration: $CONFIGURATION"
+        echo "  - pbmm2 align extra arguments: ${PBMM2_EXTRA_ARGS:-<none>}"
         echo "*************************"
 
         # Pull udocker layers from cache if requested
@@ -147,6 +169,7 @@ steps:
           echo "  - Threads: $AGENT_CPU_CORES"
           echo "  - Memory: ${AGENT_MEMORY_GB}G"
           echo "  - Alignment Chunking: $use_alignment_chunking (16 chunks when enabled)"
+          echo "  - Configuration: $CONFIGURATION (pbmm2 align extra arguments: ${PBMM2_EXTRA_ARGS:-<none>})"
           echo "================================================"
           
           # Record start time
@@ -158,6 +181,7 @@ steps:
             --argjson use_alignment_chunking "$use_alignment_chunking" \
             --arg ref_fasta "$LOCAL_REF_FASTA" \
             --arg ref_name "GRCh38" \
+            --arg extra_args "$PBMM2_EXTRA_ARGS" \
             '{
               "pbmm2.sample_id": $sample_id,
               "pbmm2.bam": $alignment_file,
@@ -173,7 +197,10 @@ steps:
                 "gpuType": "",
                 "container_registry": "quay.io/pacbio"
               }
-            }' > /scratch/inputs.json
+            }
+            + (if $extra_args != "" then {"pbmm2.pbmm2_align_wgs.extra_args": $extra_args} else {} end)' > /scratch/inputs.json
+          echo "WDL inputs:"
+          cat /scratch/inputs.json
 
           # Run miniwdl and capture exit code, but don't exit on failure
           echo "Running pbmm2 alignment..."
