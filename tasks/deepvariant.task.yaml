@@ -43,7 +43,7 @@ parameters:
   - name: configuration
     label: Configuration
     type: enum
-    value: "stock"
+    value: "optimized"
     choices: [stock, optimized]
     help: "stock: upstream DeepVariant (google/deepvariant:1.10.0) run exactly as HiFi-human-WGS-WDL v4.1.0 runs it. optimized: the Golden Helix build of DeepVariant 1.10.0 in the selected DeepVariant Mode, with more make_examples tasks running at a time."
 

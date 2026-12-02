@@ -74,7 +74,7 @@ stages:
       - name: configuration
         label: Configuration
         type: enum
-        value: "stock"
+        value: "optimized"
         choices: [stock, optimized]
         help: "stock: pbmm2 and DeepVariant exactly as upstream HiFi-human-WGS-WDL v4.1.0 runs them (google/deepvariant:1.10.0). optimized: pbmm2 align with -r 500 and the Golden Helix build of DeepVariant 1.10.0 in the selected DeepVariant Mode. All other stages are the same."
 

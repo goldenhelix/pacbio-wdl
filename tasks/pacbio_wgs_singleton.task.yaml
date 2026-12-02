@@ -49,7 +49,7 @@ parameters:
   - name: configuration
     label: Configuration
     type: enum
-    value: "stock"
+    value: "optimized"
     choices: [stock, optimized]
     help: "stock: the upstream workflow unchanged. optimized: pbmm2 align with -r 500, the Golden Helix build of DeepVariant 1.10.0 in the selected DeepVariant Mode, and more make_examples tasks running at a time."
 

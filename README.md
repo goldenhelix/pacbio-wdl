@@ -32,12 +32,14 @@ Since v4.1.0 of this repository TRGT runs **after** HiPhase, as upstream does si
 
 Both workflows have a **Configuration** parameter (on the pbmm2 Alignment stage) with two values. Everything not listed here is identical between the two, so the same manifest can be run once with each value, into two different output folders, to compare them.
 
-| | `stock` (default) | `optimized` |
+| | `stock` | `optimized` (default) |
 | --- | --- | --- |
 | pbmm2 align | upstream command | upstream command with `-r 500` (chaining/alignment bandwidth 500; about 1.4x faster alignment, small variant and Sawfish accuracy unchanged in our measurements) |
 | DeepVariant image | `google/deepvariant:1.10.0` | `registry.goldenhelix.com/public/deepvariant-gh:1.10.0-gh4` (Golden Helix build of DeepVariant 1.10.0) |
 | DeepVariant commands | upstream commands | selected by **DeepVariant Mode**, see below |
 | make_examples tasks running at a time on a 32-core / 64 GB agent | 16 of 64 (upstream 1.10.0 peaks near 33 GB with 16 and does not fit 32) | 32 of 64 (peaks near 37 GB at 30x) |
+
+`optimized` is the default. Its fast DeepVariant modes need a CPU with `avx512_bf16` or `amx_bf16`; on other CPUs use DeepVariant Mode `exact` or the `stock` configuration.
 
 With `stock` the pbmm2 and DeepVariant commands that run are byte-for-byte the commands of upstream v4.1.0 (see `tasks/setup.md` for how this is checked). The failed-reads alignment always uses the stock pbmm2 command.
 

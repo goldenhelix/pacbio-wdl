@@ -27,7 +27,7 @@ OPTIMIZED_PBMM2_EXTRA_ARGS="-r 500"
 # Reads:  configuration, pbmm2_extra_args
 # Sets:   CONFIGURATION, PBMM2_EXTRA_ARGS (empty: upstream pbmm2 align command)
 resolve_pbmm2_configuration() {
-    CONFIGURATION="${configuration:-stock}"
+    CONFIGURATION="${configuration:-optimized}"
     local default_extra_args
     case "$CONFIGURATION" in
         stock)     default_extra_args="" ;;
@@ -51,7 +51,7 @@ resolve_pbmm2_configuration() {
 #         ME_TASKS_PER_CALL             make_examples tasks per WDL call (8, fixed by deepvariant.wdl)
 #         ME_CONCURRENT_CALLS           make_examples WDL calls that fit the agent at a time
 resolve_deepvariant_configuration() {
-    CONFIGURATION="${configuration:-stock}"
+    CONFIGURATION="${configuration:-optimized}"
     DV_MODE_NAME="${deepvariant_mode:-fast}"
     DV_MODE_INTERFACE="${deepvariant_mode_interface:-wrappers}"
     DEEPVARIANT_IMAGE="${deepvariant_image:-}"

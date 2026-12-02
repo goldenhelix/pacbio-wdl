@@ -46,7 +46,7 @@ parameters:
   - name: configuration
     label: Configuration
     type: enum
-    value: "stock"
+    value: "optimized"
     choices: [stock, optimized]
     help: "stock: pbmm2 align exactly as HiFi-human-WGS-WDL v4.1.0 runs it. optimized: the same command with the chaining/alignment bandwidth set to 500 (-r 500), which aligns about 1.4x faster. Failed target reads are always aligned with the stock command."
 
