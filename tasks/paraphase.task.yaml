@@ -34,10 +34,10 @@ steps:
     description: "Haplotype genes in hard to align regions using Paraphase."
     args:
       - |- # shell
-        set -eu pipefail
+        set -euo pipefail
 
         # Set up resource path
-        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
+        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
         # TASK_NAME=$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$PWD")")")")")
 
         # Function to handle miniwdl failure
@@ -51,9 +51,15 @@ steps:
 
         # Set environment variables for miniwdl
         export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
+        # Run udocker through the wrapper that makes the Ubuntu 26.04 tool images work under proot
+        export MINIWDL__UDOCKER__EXE="$(jq -cn --arg w "$TASK_DIR/utils/udocker-gnu-coreutils.sh" '["bash", $w]')"
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
         export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
+
+        # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+        # containers of an older release is not restored (it is only ever written once per key).
+        UDOCKER_CACHE_FILE="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0.tar"
         
         # Set up reference files (hardcoded from ref_map)
         REF_FASTA="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta"
@@ -75,13 +81,9 @@ steps:
           exit 1
         fi
         
-        # Pull udocker layers from cache if requested
-        if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
-          echo "Pulling udocker image from cache..."
-          mkdir -p /scratch/.udocker
-          cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
-            { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
-        fi
+        # Restore the udocker images of this task from the cache, if there is one
+        source "$TASK_DIR/utils/utils.sh"
+        restore_udocker_cache "$UDOCKER_CACHE_FILE"
         
         # Check for required input files
         if [ ! -f "$aligned_bam" ]; then
@@ -149,15 +151,23 @@ steps:
           handle_miniwdl_failure $PARAPHASE_EXIT_CODE
         fi
 
-        echo "Paraphase completed successfully"
-        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}" 
+        echo "Paraphase run finished"
+        # The messages are appended to this file: drop the one of an earlier run of this sample.
+        rm -f "$output_folder/${sample_id}.paraphase.msg"
+        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "${sample_id}"
         
-        # Copy udocker cache to output folder
-        if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
-          echo "Copying udocker cache to resources folder..."
-          mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
+        # Keep the udocker images of this task for later runs
+        if [ "$cache_udocker_images" = true ]; then
+          save_udocker_cache "$UDOCKER_CACHE_FILE"
         fi
 
-        echo "Paraphase gene haplotyping completed successfully"
-        echo "Output files copied to: $output_folder"
+        # A failure of Paraphase does not fail the task (as upstream): it is reported in
+        # <sample_id>.paraphase.msg. Say so here, so that it is not mistaken for a clean run.
+        if [ -s "$output_folder/${sample_id}.paraphase.msg" ]; then
+          echo "WARNING: Paraphase reported problems for ${sample_id} (see ${sample_id}.paraphase.msg):" >&2
+          sed 's/^/  /' "$output_folder/${sample_id}.paraphase.msg" >&2
+          echo "Paraphase finished with messages; the outputs it did produce were copied to: $output_folder"
+        else
+          echo "Paraphase gene haplotyping completed successfully"
+          echo "Output files copied to: $output_folder"
+        fi

@@ -27,7 +27,10 @@ if [ -f "/scratch/_LAST/outputs.json" ]; then
     # Use jq to iterate through each output and handle files vs non-files
     jq -r 'to_entries[] | "\(.key)\t\(.value | type)\t\(.value)"' /scratch/_LAST/outputs.json | while IFS=$'\t' read -r output_key value_type output_value; do
         
-        if [ "$value_type" = "array" ]; then
+        if [ "$value_type" = "null" ]; then
+            # Optional output that was not produced (e.g. no 6mA pileup, failed kivvi genotyping)
+            echo "Skipping undefined optional output: $output_key"
+        elif [ "$value_type" = "array" ]; then
             # Handle array values - extract each item and process it
             echo "Processing array output: $output_key"
             # Use a different approach to extract array items with proper escaping

@@ -38,7 +38,7 @@ steps:
     type: cmd
     args:
       - |- # shell
-        set -eu pipefail  
+        set -euo pipefail
 
         # Implementation notes:
         # - Uses per-sample, per-task vspipeline_inputs.json files to determine samples and file paths
@@ -79,7 +79,7 @@ steps:
         echo "Extracting sample names from all vspipeline_inputs.json files..."
 
         # Collect all unique sample names from all JSON files
-        sample_names=$(echo "$vspipeline_inputs_files" | xargs -I {} sh -c 'jq -r ".samples | keys[]" "{}" 2>/dev/null' | sort -u)
+        sample_names=$(echo "$vspipeline_inputs_files" | xargs -I {} sh -c 'jq -r ".samples | keys[]" "{}" 2>/dev/null' | sort -u || true)
 
         echo "Found samples:"
         echo "$sample_names" | while read -r sample; do
@@ -97,47 +97,21 @@ steps:
             echo "Querying sample catalog for sample: $sample_name..."
             echo "Running query Sample:eq:$sample_name"
 
-            # Query tumor status
-            tumor=$(gautil client catalog-export SampleCatalog Sample:eq:"$sample_name" \
-                --fields="Tumor" \
-                --output=tsv 2>/dev/null | tail -n 1 | tr -d '\r\n\t ')
+            # Tumor status and matched normal of the sample. The export is read as JSON: the
+            # tab-separated output starts with the record ID and has no header line.
+            catalog_record=$(gautil client catalog-export SampleCatalog Sample:eq:"$sample_name" \
+                --fields="Tumor,NormalSample" --output=json 2>/dev/null || true)
+            tumor=$(jq -r '.[0].Tumor // empty' <<< "$catalog_record" 2>/dev/null || true)
+            normal_sample=$(jq -r '.[0].NormalSample // empty' <<< "$catalog_record" 2>/dev/null || true)
 
-            # Query normal sample
-            normal_sample=$(gautil client catalog-export SampleCatalog Sample:eq:"$sample_name" \
-                --fields="NormalSample" \
-                --output=tsv 2>/dev/null | tail -n 1 | tr -d '\r\n\t ')
-
-            # Check if any data was found
             if [[ -z "$tumor" && -z "$normal_sample" ]]; then
-                echo "Sample $sample_name not found in catalog as primary entry"
-                echo "Checking if this sample appears as a matched normal for any tumor samples..."
-                
-                # Query if this sample appears as NormalSample for any other tumor samples
-                tumor_samples=$(gautil client catalog-export SampleCatalog NormalSample:eq:"$sample_name" \
-                    --fields="Sample" \
-                    --output=tsv 2>/dev/null | tail -n +2)
-                
-                if [[ -n "$tumor_samples" ]]; then
-                    echo "Found $sample_name as matched normal for tumor sample(s):"
-                    while IFS= read -r tumor_sample; do
-                        tumor_sample=$(echo "$tumor_sample" | tr -d '\r\n\t ')
-                        if [[ -n "$tumor_sample" ]]; then
-                            echo "  • $tumor_sample"
-                        fi
-                    done <<< "$tumor_samples"
-                    # Add entry for this sample with empty tumor/normal_sample
-                    # The Python grouping logic will connect it to the tumor samples via the
-                    # tumor samples' metadata (where this sample appears as NormalSample)
-                    echo -e "$sample_name\t\t" >> sample_metadata.tsv
-                else
-                    echo "Sample $sample_name not found in catalog at all"
-                    continue
-                fi
-            else
-                # Append results to TSV
-                echo -e "$sample_name\t$tumor\t$normal_sample" >> sample_metadata.tsv
+                echo "No tumor or matched normal information for $sample_name in the Sample Catalog"
             fi
-            
+
+            # Every sample gets a row, also one that is not in the catalog: it then forms its own
+            # project unless another sample names it as its matched normal.
+            echo -e "$sample_name\t$tumor\t$normal_sample" >> sample_metadata.tsv
+
             # Print results to console for logging
             echo "Results for sample $sample_name:"
             echo "• Tumor: $tumor"
@@ -148,7 +122,13 @@ steps:
         echo "Sample metadata saved to sample_metadata.tsv"
         echo "Finding related samples..."
 
-        python3 "${TASK_DIR}/utils/vspipeline_utilities.py" find-relationships --samples sample_metadata.tsv --output related_samples.csv
+        # Cohort Mode puts every sample into one group; otherwise samples are grouped by the
+        # relationships recorded in the Sample Catalog. Only find-relationships takes --cohort.
+        relationship_args=(--samples sample_metadata.tsv --output related_samples.csv)
+        if [ "$cohort" == "true" ]; then
+            relationship_args+=(--cohort)
+        fi
+        python3 "${TASK_DIR}/utils/vspipeline_utilities.py" find-relationships "${relationship_args[@]}"
 
         #############################
         # For each set of related samples, generate a VSBatch file
@@ -168,11 +148,6 @@ steps:
             python3 "${TASK_DIR}/utils/vspipeline_utilities.py"
             generate-vsbatch
         )
-        
-        # Add --cohort flag if needed
-        if [ "$cohort" == "true" ]; then
-            python_cmd+=(--cohort)
-        fi
         
         # Add template, samples, and all JSON files
         python_cmd+=(--template "$vsproject_template")

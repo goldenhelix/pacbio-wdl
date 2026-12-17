@@ -5,6 +5,20 @@ agent_requirements:
   cpu_cores: 48
   memory_gb: 96
 
+alternative_agent_requirements:
+  Nominal Genomes:
+    cpu_cores: 48
+    memory_gb: 96
+    description: Standard requirements for typical genome analysis
+  High Depth Genomes:
+    cpu_cores: 48
+    memory_gb: 96
+    description: Requirements for high depth genome sequencing
+  32 Cores 64 GB:
+    cpu_cores: 32
+    memory_gb: 64
+    description: Fits a 32-core / 64 GB agent (make_examples runs 16 tasks at a time)
+
 parameters:
   - name: sample_id
     label: Sample ID
@@ -26,13 +40,27 @@ parameters:
     value: true
     group: Advanced Options
 
+  - name: deepvariant_image
+    label: DeepVariant Container Image
+    type: string
+    optional: true
+    group: Advanced Options
+    help: "Full container image reference (registry/repository:tag) used for all DeepVariant steps. Leave blank for google/deepvariant:1.10.0, the image upstream HiFi-human-WGS-WDL v4.1.0 uses. The image must provide make_examples, call_variants and postprocess_variants under /opt/deepvariant/bin, the PacBio model at /opt/models/pacbio, and GNU parallel, tar and bcftools, as the google image does."
+
+  - name: make_examples_mem_gb_per_task
+    label: make_examples Memory per Task (GB)
+    type: string
+    optional: true
+    group: Advanced Options
+    help: "Memory budget in GB for one make_examples task; it decides how many of the 64 tasks run at a time (in groups of 8, limited by the cores and memory of the agent). Leave blank for 3.0."
+
 steps:
 - name: deepvariant
   type: cmd
   description: Run DeepVariant workflow
   args:
       - |- # shell
-        set -eu pipefail
+        set -euo pipefail
 
         # Extract task name from current working directory (temporary until this is defined in RC2)
         # TASK_NAME=$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$PWD")")")")")
@@ -50,13 +78,28 @@ steps:
         # Set up environment
 
         # Resources path
-        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
+        PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
 
         # Set environment variables
         export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
+        # Run udocker through the wrapper that makes the Ubuntu 26.04 tool images work under proot
+        export MINIWDL__UDOCKER__EXE="$(jq -cn --arg w "$TASK_DIR/utils/udocker-gnu-coreutils.sh" '["bash", $w]')"
         export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
-        export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
         export UDOCKER_DIR=/scratch/.udocker
+
+        # Image and make_examples parallelism; utils/configuration.sh. The commands are upstream's.
+        source "$TASK_DIR/utils/configuration.sh"
+        resolve_deepvariant_configuration
+
+        # make_examples runs as 8 WDL calls of 8 tasks each and is the only scattered call of the
+        # workflow, so the task concurrency is the number of make_examples calls running at a time.
+        export MINIWDL__SCHEDULER__TASK_CONCURRENCY=$ME_CONCURRENT_CALLS
+
+        # Udocker layer cache, keyed by the image so that switching images neither restores the
+        # layers of another image nor leaves the new image uncached (a cache is only ever written
+        # once per key).
+        UDOCKER_CACHE_KEY=$(printf '%s' "$EFFECTIVE_DEEPVARIANT_IMAGE" | tr -c 'A-Za-z0-9._-' '_')
+        UDOCKER_CACHE_FILE="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_${UDOCKER_CACHE_KEY}.tar"
 
         # Set up reference FASTA
         REF_FASTA="${PB_RESOURCES_DIR}/GRCh38/human_GRCh38_no_alt_analysis_set.fasta"
@@ -103,15 +146,12 @@ steps:
         echo "  - aligned_bam: $aligned_bam"
         echo "  - output_folder: $output_folder"
         echo "  - cache_udocker_images: $cache_udocker_images"
+        echo "  - deepvariant_image: ${DEEPVARIANT_IMAGE:-<default>}"
         echo "*************************"
 
-        # Pull udocker layers from cache if requested
-        if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
-          echo "Pulling udocker image from cache..."
-          mkdir -p /scratch/.udocker
-          cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
-            { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
-        fi
+        # Restore the udocker images of this task from the cache, if there is one
+        source "$TASK_DIR/utils/utils.sh"
+        restore_udocker_cache "$UDOCKER_CACHE_FILE"
 
         # Generate DeepVariant input JSON using jq
         echo "================================================"
@@ -127,6 +167,8 @@ steps:
         echo "  - Threads: $AGENT_CPU_CORES"
         echo "  - Memory: ${AGENT_MEMORY_GB}G"
         echo "  - GPU: false"
+        print_deepvariant_configuration
+        echo "  - Udocker Cache: $UDOCKER_CACHE_FILE"
         echo "================================================"
         
         # Record start time
@@ -140,6 +182,8 @@ steps:
           --arg ref_index "$LOCAL_REF_INDEX" \
           --arg ref_name "GRCh38" \
           --argjson gpu false \
+          --argjson max_nproc "$AGENT_CPU_CORES" \
+          --argjson configuration_inputs "$(deepvariant_wdl_inputs "deepvariant.")" \
           '{
             "deepvariant.sample_id": $sample_id,
             "deepvariant.aligned_bams": $aligned_bams,
@@ -148,6 +192,7 @@ steps:
             "deepvariant.ref_index": $ref_index,
             "deepvariant.ref_name": $ref_name,
             "deepvariant.gpu": $gpu,
+            "deepvariant.max_nproc": $max_nproc,
             "deepvariant.default_runtime_attributes": {
               "backend": "HPC",
               "preemptible_tries": 0,
@@ -157,7 +202,10 @@ steps:
               "gpuType": "",
               "container_registry": "quay.io/pacbio"
             }
-          }' > /scratch/inputs.json
+          }
+          + $configuration_inputs' > /scratch/inputs.json
+        echo "WDL inputs:"
+        cat /scratch/inputs.json
 
         # Run miniwdl and capture exit code, but don't exit on failure
         echo "Running DeepVariant variant calling..."
@@ -178,26 +226,47 @@ steps:
         DEEPVARIANT_DURATION_SEC=$((DEEPVARIANT_DURATION % 60))
         
         echo "================================================"
-        echo "✅ DEEPVARIANT VARIANT CALLING COMPLETED SUCCESSFULLY"
+        if [ $MINIWDL_EXIT_CODE -eq 0 ]; then
+          echo "✅ DEEPVARIANT VARIANT CALLING COMPLETED SUCCESSFULLY"
+        else
+          echo "❌ DEEPVARIANT VARIANT CALLING FAILED"
+        fi
         echo "================================================"
         echo "⏱️  Execution Time: ${DEEPVARIANT_DURATION_HOUR}h ${DEEPVARIANT_DURATION_MIN}m ${DEEPVARIANT_DURATION_SEC}s"
         echo "💾 Remaining Disk Space: $(df -h /scratch | tail -n 1 | awk '{print $4}')"
         echo "================================================"
+
+        # Per-step timing (make_examples shards, call_variants, postprocess_variants)
+        bash "$TASK_DIR/utils/miniwdl-call-timing.sh" /scratch/_LAST || true
         
-        # Copy udocker cache to output folder
-        if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
-          echo "Copying udocker cache to resources folder..."
-          mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-          cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
-        fi
-
-        # Process all files and values in outputs.json
-        bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "$sample_id" 
-
         if [ $MINIWDL_EXIT_CODE -ne 0 ]; then
           echo "MiniWDL run failed with exit code $MINIWDL_EXIT_CODE"
           handle_miniwdl_failure $MINIWDL_EXIT_CODE
         fi
+
+        # Keep the udocker images of this task for later runs
+        if [ "$cache_udocker_images" = true ]; then
+          save_udocker_cache "$UDOCKER_CACHE_FILE"
+        fi
+
+        # Copy the outputs. The WDL names them as upstream does, <sample>.GRCh38.small_variants.*;
+        # the other tasks of this repository expect them without the reference name.
+        mkdir -p "$output_folder"
+        for output_key in vcf vcf_index gvcf gvcf_index; do
+          output_file=$(jq -r --arg k "deepvariant.$output_key" '.[$k] // empty' /scratch/_LAST/outputs.json)
+          if [ -z "$output_file" ] || [ ! -f "$output_file" ]; then
+            if [ "$output_key" = "vcf" ] || [ "$output_key" = "vcf_index" ]; then
+              echo "Error: DeepVariant output '$output_key' not found in /scratch/_LAST/outputs.json"
+              exit 1
+            fi
+            continue
+          fi
+          output_name=$(basename "$output_file")
+          output_name="${output_name/#${sample_id}.GRCh38./${sample_id}.}"
+          echo "Copying file: $output_file to $output_folder/$output_name"
+          cp "$output_file" "$output_folder/$output_name"
+          sync "$output_folder/$output_name" 2>/dev/null || true
+        done
         
         echo "*************************"
         echo "DeepVariant variant calling completed successfully"

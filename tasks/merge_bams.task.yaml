@@ -35,40 +35,123 @@ steps:
       - |- # shell
         set -euo pipefail
 
-        # Function to handle miniwdl failure
-        handle_miniwdl_failure() {
-          local exit_code=$1
-          echo "MiniWDL run failed with exit code $exit_code"
-          echo "Capturing debug information..."
-          bash "$TASK_DIR/utils/miniwdl-debug-capture.sh" /scratch/_LAST "$input_folder" "$TASK_NAME"
-          exit $exit_code
-        }
+        output_bam_path="${input_folder}/${sample_id}.aligned.bam"
+        fail_reads_bam_path="${input_folder}/${sample_id}.GRCh38.baited_fail_reads.bam"
 
-        # Find input BAM files
-        if [ "$merge_failed_reads" = "false" ]; then
-          mapfile -t INPUT_BAMS < <(find "$input_folder" -name "${sample_id}.*.bam" | grep -vi "baited_fail_reads" | grep -vi "paraphase")
+        source "$TASK_DIR/utils/utils.sh"
+
+        # Find the BAM files of the sample. Each alignment task lists the files it wrote in
+        # alignment_outputs/<sample_id>.lists/; only those files are merged. Without lists (a
+        # folder aligned by an older version of the workflow) the files are found by name:
+        # <sample_id>.<movie>.aligned.bam and <sample_id>.<reference>.baited_fail_reads.bam.
+        list_dir="${input_folder}/alignment_outputs/${sample_id}.lists"
+        BAM_NAMES=()
+        have_lists=false
+        if recorded_bams=$(recorded_alignment_outputs "$input_folder" "$sample_id"); then
+          have_lists=true
+          echo "Taking the BAM files of $sample_id from the lists in $list_dir"
+          mapfile -t BAM_NAMES <<< "$recorded_bams"
         else
-          mapfile -t INPUT_BAMS < <(find "$input_folder" -name "${sample_id}.*.bam" | grep -vi "paraphase")
+          mapfile -t BAM_NAMES < <(find "$input_folder" -maxdepth 1 -type f \
+            \( -name "${sample_id}.*.aligned.bam" -o -name "${sample_id}.*.baited_fail_reads.bam" \) \
+            ! -name "$(basename "$fail_reads_bam_path")" -printf '%f\n' | sort)
         fi
-        
+
+        # Aligned HiFi reads and baited fail reads, and the listed files that are no longer there
+        ALIGNED_BAMS=()
+        FAIL_READS_BAMS=()
+        MISSING_ALIGNED=()
+        MISSING_FAIL_READS=()
+        for bam_name in "${BAM_NAMES[@]}"; do
+          if [[ "$bam_name" == *baited_fail_reads* ]]; then
+            if [ -f "${input_folder}/${bam_name}" ]; then FAIL_READS_BAMS+=("${input_folder}/${bam_name}"); else MISSING_FAIL_READS+=("$bam_name"); fi
+          else
+            if [ -f "${input_folder}/${bam_name}" ]; then ALIGNED_BAMS+=("${input_folder}/${bam_name}"); else MISSING_ALIGNED+=("$bam_name"); fi
+          fi
+        done
+
+        # Baited fail reads: the alignment task writes one BAM per fail reads file. They are
+        # combined into <sample_id>.GRCh38.baited_fail_reads.bam, which TRGT reads next to the
+        # aligned BAM (upstream merges them the same way, with pbsamoa). With "Merge Failed
+        # Reads" they go into the aligned BAM instead.
+        INPUT_BAMS=("${ALIGNED_BAMS[@]}")
+        MISSING_INPUTS=("${MISSING_ALIGNED[@]}")
+        if [ "$merge_failed_reads" = "true" ]; then
+          INPUT_BAMS+=("${FAIL_READS_BAMS[@]}")
+          MISSING_INPUTS+=("${MISSING_FAIL_READS[@]}")
+          if [ ${#FAIL_READS_BAMS[@]} -eq 0 ] && [ ${#MISSING_FAIL_READS[@]} -eq 0 ] && [ -f "$fail_reads_bam_path" ] && [ "$have_lists" = false ]; then
+            INPUT_BAMS+=("$fail_reads_bam_path")
+          fi
+        elif [ ${#MISSING_FAIL_READS[@]} -gt 0 ]; then
+          if [ ! -f "$fail_reads_bam_path" ]; then
+            echo "Error: baited fail reads BAM files listed in $list_dir are missing from $input_folder:"
+            printf '  - %s\n' "${MISSING_FAIL_READS[@]}"
+            exit 1
+          fi
+          echo "$(basename "$fail_reads_bam_path") already exists and ${#MISSING_FAIL_READS[@]} of its inputs are already removed: the fail reads are already combined."
+          for bam in "${FAIL_READS_BAMS[@]}"; do
+            echo "  - Deleting leftover input $(basename "$bam")"
+            rm -f "$bam" "${bam}.bai"
+          done
+        elif [ ${#FAIL_READS_BAMS[@]} -gt 0 ]; then
+          echo "Combining ${#FAIL_READS_BAMS[@]} baited fail reads BAM file(s) into $(basename "$fail_reads_bam_path")"
+          fail_reads_tmp="/scratch/${sample_id}.baited_fail_reads.tmp.bam"
+          if [ ${#FAIL_READS_BAMS[@]} -eq 1 ]; then
+            cp "${FAIL_READS_BAMS[0]}" "$fail_reads_tmp"
+          else
+            samtools merge -f -c -p -@ "$AGENT_CPU_CORES" -o "$fail_reads_tmp" "${FAIL_READS_BAMS[@]}"
+          fi
+          samtools index -@ "$AGENT_CPU_CORES" "$fail_reads_tmp"
+          # cp + rm instead of mv for S3 mounts that don't support atomic rename
+          cp "$fail_reads_tmp" "$fail_reads_bam_path"
+          cp "${fail_reads_tmp}.bai" "${fail_reads_bam_path}.bai"
+          rm -f "$fail_reads_tmp" "${fail_reads_tmp}.bai"
+          for bam in "${FAIL_READS_BAMS[@]}"; do
+            rm -f "$bam" "${bam}.bai"
+          done
+        fi
+
+        # A listed file that is gone means an earlier run of this task already merged the sample
+        # and removed its inputs. Merging the files that are left would drop reads, so keep the
+        # merged BAM and only remove the leftovers.
+        if [ ${#MISSING_INPUTS[@]} -gt 0 ]; then
+          if [ -f "$output_bam_path" ]; then
+            echo "$(basename "$output_bam_path") already exists and ${#MISSING_INPUTS[@]} of its inputs are already removed: the sample is already merged."
+            for bam in "${INPUT_BAMS[@]}"; do
+              echo "  - Deleting leftover input $(basename "$bam")"
+              rm -f "$bam" "${bam}.bai"
+            done
+            exit 0
+          fi
+          echo "Error: BAM files listed in $list_dir are missing from $input_folder:"
+          printf '  - %s\n' "${MISSING_INPUTS[@]}"
+          exit 1
+        fi
+
         # Check if no BAM files found
         if [ ${#INPUT_BAMS[@]} -eq 0 ]; then
-          echo "Error: No BAM files matching pattern ${sample_id}.*.bam found in "$input_folder""
+          if [ -f "$output_bam_path" ]; then
+            echo "Nothing to merge: $(basename "$output_bam_path") already exists."
+            exit 0
+          fi
+          echo "Error: No aligned BAM files of sample ${sample_id} found in $input_folder"
           exit 1
         fi
 
         # Check if there is only one BAM file found
         if [ ${#INPUT_BAMS[@]} -eq 1 ]; then
-          echo "Only one BAM file found, copying to aligned.bam"
-          if [[ "$(basename "${INPUT_BAMS[0]}")" != "${sample_id}.aligned.bam" ]]; then
-            # Use cp + rm instead of mv for S3 mounts that don't support atomic rename
-            cp "${INPUT_BAMS[0]}" "${input_folder}/${sample_id}.aligned.bam"
-            if [ -f "${INPUT_BAMS[0]}.bai" ]; then
-              cp "${INPUT_BAMS[0]}.bai" "${input_folder}/${sample_id}.aligned.bam.bai"
-              rm -f "${INPUT_BAMS[0]}.bai"
-            fi
-            rm -f "${INPUT_BAMS[0]}"
+          echo "Only one BAM file found, copying to $(basename "$output_bam_path")"
+          # Use cp + rm instead of mv for S3 mounts that don't support atomic rename
+          cp "${INPUT_BAMS[0]}" "$output_bam_path"
+          if [ -f "${INPUT_BAMS[0]}.bai" ]; then
+            cp "${INPUT_BAMS[0]}.bai" "${output_bam_path}.bai"
+            rm -f "${INPUT_BAMS[0]}.bai"
+          else
+            # Never leave the index of an earlier BAM next to the new one
+            rm -f "${output_bam_path}.bai"
+            samtools index -@ "$AGENT_CPU_CORES" "$output_bam_path"
           fi
+          rm -f "${INPUT_BAMS[0]}"
           exit 0
         fi
 
@@ -127,7 +210,8 @@ steps:
         LOCAL_BAMS=()
         for bam in "${INPUT_BAMS[@]}"; do
           local_bam="/scratch/$(basename "$bam").local.bam"
-          dd if="$bam" of="$local_bam" bs=1M conv=fsync status=progress > /dev/null 2>&1
+          dd if="$bam" of="$local_bam" bs=1M conv=fsync status=none || \
+            { echo "Error: could not copy $(basename "$bam") to /scratch"; exit 1; }
           LOCAL_BAMS+=("$local_bam")
         done
         echo "BAM files copied to /scratch with .local extension"
@@ -137,11 +221,11 @@ steps:
         done
 
         echo "Merging BAM files..."
-        samtools merge -f --verbosity 3 -c -p -o "/scratch/${sample_id}.aligned.bam.local.tmp" "${LOCAL_BAMS[@]}"
+        samtools merge -f --verbosity 3 -c -p -@ "$AGENT_CPU_CORES" -o "/scratch/${sample_id}.aligned.bam.local.tmp" "${LOCAL_BAMS[@]}"
         rm -rf "${LOCAL_BAMS[@]}"
 
         echo "Indexing merged BAM..."
-        samtools index "/scratch/${sample_id}.aligned.bam.local.tmp"
+        samtools index -@ "$AGENT_CPU_CORES" "/scratch/${sample_id}.aligned.bam.local.tmp"
         mv "/scratch/${sample_id}.aligned.bam.local.tmp" "${input_folder}/${sample_id}.aligned.bam"
         mv "/scratch/${sample_id}.aligned.bam.local.tmp.bai" "${input_folder}/${sample_id}.aligned.bam.bai"
 
@@ -151,24 +235,27 @@ steps:
 
         # Delete input BAM files from input directory, excluding the output BAM
         echo "Deleting input BAM files from input directory..."
-        output_bam_path="${input_folder}/${sample_id}.aligned.bam"
-        
+        # An input left behind would be taken for the aligned BAM of another sample by the next
+        # stages, so a failed delete fails the task.
+        delete_failed=false
         for bam in "${INPUT_BAMS[@]}"; do
           # Skip deletion if this file matches the output BAM
           if [ "$bam" = "$output_bam_path" ]; then
             echo "  - Skipping $(basename "$bam") (this is the output file)"
             continue
           fi
-          
-          if [ -f "$bam" ]; then
-            echo "  - Deleting $(basename "$bam")"
-            rm -f "$bam" || { echo "Warning: Failed to delete $bam"; }
-          fi
-          if [ -f "${bam}.bai" ]; then
-            echo "  - Deleting $(basename "${bam}.bai")"
-            rm -f "${bam}.bai" || { echo "Warning: Failed to delete ${bam}.bai"; }
+
+          echo "  - Deleting $(basename "$bam")"
+          rm -f "$bam" "${bam}.bai" || true
+          if [ -e "$bam" ] || [ -e "${bam}.bai" ]; then
+            echo "Error: could not delete $bam or its index"
+            delete_failed=true
           fi
         done
+        if [ "$delete_failed" = true ]; then
+          echo "The merged BAM is complete. Delete the files above from $input_folder, then continue the workflow."
+          exit 1
+        fi
         echo "Input BAM files deleted successfully"
       
         # Post-execution logging

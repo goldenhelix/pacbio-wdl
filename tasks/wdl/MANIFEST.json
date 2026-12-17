@@ -2,7 +2,7 @@
   "mainWorkflowURL": "singleton.wdl",
   "meta": {
     "miniwdl": {
-      "version": "v1.12.1"
+      "version": "v1.14.2"
     }
   }
 }

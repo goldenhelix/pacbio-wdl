@@ -13,6 +13,7 @@ parameters:
     type: file
     supports_location_mode: 'read_only'
     pattern_match:
+      - "*.pbstarphase.tsv"
       - "*.pharmcat.tsv"
     create: false
     list: true
@@ -29,7 +30,7 @@ steps:
       image: ${VSPIPELINE_DOCKER_IMAGE}
     args:
       - |- # shell
-        set -eu pipefail
+        set -euo pipefail
 
         export GOLDENHELIX_USERDATA=${WORKSPACE_DIR}/AppData
 

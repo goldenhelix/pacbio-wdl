@@ -36,25 +36,27 @@ steps:
   description: Run mosdepth to calculate depth of coverage for BAM. 
   args: 
     - |- # shell
-      set -eu pipefail
+      set -euo pipefail
 
       # Set up resource path
-      PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v3.1.0"
+      PB_RESOURCES_DIR="${WORKSPACE_DIR}/${RESOURCES_PATH}/hifi-wdl-resources-v4.0.0-GRCh38"
       # TASK_NAME=$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$PWD")")")")")
 
       # Set environment variables for miniwdl
       export MINIWDL__SCHEDULER__CONTAINER_BACKEND=udocker
+      # Run udocker through the wrapper that makes the Ubuntu 26.04 tool images work under proot
+      export MINIWDL__UDOCKER__EXE="$(jq -cn --arg w "$TASK_DIR/utils/udocker-gnu-coreutils.sh" '["bash", $w]')"
       export MINIWDL__FILE_IO__ALLOW_ANY_INPUT=true
       export MINIWDL__SCHEDULER__TASK_CONCURRENCY=8
       export UDOCKER_DIR=/scratch/.udocker
+
+      # Udocker layer cache. Keyed by the vendored WDL release so that a cache written for the
+      # containers of an older release is not restored (it is only ever written once per key).
+      UDOCKER_CACHE_FILE="${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}_wdl-v4.1.0.tar"
       
-      # Pull udocker layers from cache if requested
-      if [ -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
-        echo "Pulling udocker image from cache..."
-        mkdir -p /scratch/.udocker
-        cp -R "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"/* /scratch/.udocker/ || \
-          { echo "Failed to copy udocker cache to /scratch/.udocker; will pull layers instead"; }
-      fi
+      # Restore the udocker images of this task from the cache, if there is one
+      source "$TASK_DIR/utils/utils.sh"
+      restore_udocker_cache "$UDOCKER_CACHE_FILE"
       
       # Find BAM index file
       BAM_INDEX="${aligned_bam}.bai"
@@ -105,17 +107,6 @@ steps:
       MINIWDL_EXIT_CODE=$?
       set -e
 
-      echo "mosdepth completed successfully"
-      
-      if [ "$cache_udocker_images" = true ] && [ ! -d "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" ]; then
-        echo "Copying udocker cache to resources folder..."
-        mkdir -p "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}"
-        cp -r /scratch/.udocker/layers /scratch/.udocker/repos "${WORKSPACE_DIR}/${RESOURCES_PATH}/udocker_cache/${TASK_NAME}" 2>/dev/null || true
-      fi
-
-      # Process all files and values in outputs.json
-      bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "$sample_id" 
-
       # Function to handle miniwdl failure
       handle_miniwdl_failure() {
         local exit_code=$1
@@ -126,34 +117,21 @@ steps:
       }
 
       if [ $MINIWDL_EXIT_CODE -ne 0 ]; then
-          echo "MiniWDL run failed with exit code $MINIWDL_EXIT_CODE"
           handle_miniwdl_failure $MINIWDL_EXIT_CODE
       fi
 
-      # Process predicted sex output
+      echo "mosdepth completed successfully"
+
+      # Keep the udocker images of this task for later runs
+      if [ "$cache_udocker_images" = true ]; then
+        save_udocker_cache "$UDOCKER_CACHE_FILE"
+      fi
+
+      # Process all files and values in outputs.json
+      bash "$TASK_DIR/utils/process-outputs.sh" "$output_folder" "$sample_id"
+
+      # Record the inferred sex in the Sample Catalog (InferredSex; Sex is never written)
       if [ "$infer_sex" = true ]; then
-
-        echo "Processing predicted sex output"
-
-        # Get "inferred_sex" from outputs.json
-        inferred_sex=$(jq -r '.["mosdepth.inferred_sex"]' /scratch/_LAST/outputs.json)
-        echo "Inferred sex: $inferred_sex"
-
-        # Update "sex" in catalog
-        sex=$(gautil client catalog-export SampleCatalog Sample:eq:"$sample_id" --fields="Sex" | tail -n 1 | tr -d '\r\n\t ') || \
-          { echo "WARNING: Failed to get sex from catalog"; exit 0; }
-        if [ -z "$sex" ]; then
-          echo "No sex field found in catalog, updating sex in catalog to: $inferred_sex"
-          gautil client catalog-upsert SampleCatalog Sample="$sample_id" Sex="$inferred_sex" || \
-            { echo "WARNING: Failed to update sex in catalog"; }
-        elif [ "${sex,,}" != "${inferred_sex,,}" ]; then
-          echo "WARNING: Sex field in catalog does not match predicted sex: $sex != $inferred_sex"
-          echo "Updating inferred sex in catalog to: $inferred_sex"
-          gautil client catalog-upsert SampleCatalog Sample="$sample_id" InferredSex="$inferred_sex" || \ 
-            { echo "WARNING: Failed to update inferred sex in catalog"; }
-        else
-          echo "Sex field found in catalog and matches predicted sex: $sex == $inferred_sex"
-          echo "Skipping update"
-        fi
-
-      fi 
+        record_inferred_sex "$sample_id" "$(jq -r '.["mosdepth.inferred_sex"] // empty' /scratch/_LAST/outputs.json)"
+      fi
+ 

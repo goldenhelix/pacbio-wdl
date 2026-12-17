@@ -48,7 +48,7 @@ steps:
       image: ${VSPIPELINE_DOCKER_IMAGE}
     args:
       - |- # shell
-        set -eu pipefail
+        set -euo pipefail
 
         # Set up environment variables from workspace defaults
         export GOLDENHELIX_USERDATA=${WORKSPACE_DIR}/AppData
@@ -70,7 +70,7 @@ steps:
         fi
 
         # Create project directory if it doesn't exist, and check for project directory
-        mkdir -p ${project_directory}
+        mkdir -p "${project_directory}"
         if [[ -d "${project_directory}/${project_name}" && "${overwrite_project}" == "false" ]]; then
           echo "Project directory already exists and overwrite is set to false"
           exit 1

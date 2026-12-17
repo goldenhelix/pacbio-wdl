@@ -30,12 +30,42 @@ steps:
     type: cmd
     args:
       - |- # shell
-        set -eu pipefail
+        set -euo pipefail
 
         # If folder name is not provided, use the name of the folder containing the batch TSV file
         if [ -z "$folder_name" ]; then
             folder_name=$(dirname "$input_tsv")
             folder_name=$(basename "$folder_name")
+        fi
+
+        # Check the sample IDs of the batch file. They become part of file names; the characters
+        # allowed are those of HiFi-human-WGS-WDL: letters, digits, periods, dashes and underscores.
+        bad_sample_ids=$(awk -F'\t' '
+          { gsub(/\r/, "") }
+          NR == 1 { for (i = 1; i <= NF; i++) if ($i == "sample_id") column = i; next }
+          column && NF && $column !~ /^[A-Za-z0-9._-]+$/ { printf "  line %d: \"%s\"\n", NR, $column }
+        ' "$input_tsv")
+        if [ -n "$bad_sample_ids" ]; then
+            echo "Error: sample IDs in $(basename "$input_tsv") may only contain letters, digits, periods, dashes and underscores:"
+            echo "$bad_sample_ids"
+            exit 1
+        fi
+
+        # Each alignment writes BAM files named after the sample and its input file, so two files
+        # of one sample with the same name would overwrite each other and reads would be lost.
+        duplicate_inputs=$(awk -F'\t' '
+          { gsub(/\r/, "") }
+          NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "sample_id") sample = i; if ($i == "alignment_file") file = i }; next }
+          sample && file && NF {
+            n = split($file, parts, "/"); key = $sample "\t" parts[n]
+            if (key in seen) printf "  line %d: %s is already listed for sample %s on line %d\n", NR, parts[n], $sample, seen[key]
+            else seen[key] = NR
+          }
+        ' "$input_tsv")
+        if [ -n "$duplicate_inputs" ]; then
+            echo "Error: the files of a sample in $(basename "$input_tsv") must each have a different file name:"
+            echo "$duplicate_inputs"
+            exit 1
         fi
 
         # Create output directory
@@ -44,9 +74,13 @@ steps:
 
         echo "Output folder: $output_folder"
 
+        # Start with no record of earlier alignments: the alignment tasks of this run list the
+        # BAMs they write in alignment_outputs/<sample_id>.lists/ for the Merge BAMs task.
+        rm -rf "$output_folder/alignment_outputs"
+
         # Warn if output directory is not empty
         if [ "$(ls -A "$output_folder")" ]; then
-            echo "WARNING: The output directory '$output_folder' is not empty."
+            echo "WARNING: The output directory '$output_folder' is not empty. Results of an earlier run with the same sample IDs will be overwritten."
         fi
 
         output_folder_rel="${output_folder#$WORKSPACE_DIR/}"
